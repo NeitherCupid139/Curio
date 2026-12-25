@@ -1,0 +1,251 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.0"
+      - "*.*.0"
+      - "v*.*.[1-9]"
+      - "*.*.[1-9]"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "手动发布版本号（支持 X.Y.Z，如 0.4.1；留空则读取 nsh.json）"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  NSH_VERSION: "0.11.0"
+
+jobs:
+  meta:
+    name: Resolve Release Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve and validate release version
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "push" ]; then
+            RAW="${GITHUB_REF_NAME}"
+            TAG="${GITHUB_REF_NAME}"
+          else
+            RAW="${{ inputs.version }}"
+            if [ -z "$RAW" ]; then
+              RAW="$(node -e "console.log(JSON.parse(require('fs').readFileSync('nsh.json','utf8')).version)")"
+            fi
+            TAG="v${RAW#v}"
+          fi
+
+          if ! [[ "$RAW" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::仅支持标准版本号（X.Y.Z，例如 v0.4.1），当前版本为：$RAW"
+            exit 1
+          fi
+
+          VERSION="${RAW#v}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release version=${VERSION}, tag=${TAG}"
+
+  build-macos:
+    name: Build macOS (ARM64)
+    needs: meta
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ext/curio-native
+
+      - name: Install NSH CLI (${{ env.NSH_VERSION }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.nsh-cli"
+          curl -fsSL "https://github.com/longbridge/nsh/releases/download/v${NSH_VERSION}/nsh-macos-arm64.tar.gz" \
+            | tar -xz -C "$HOME/.nsh-cli"
+          NSH_BIN="$(find "$HOME/.nsh-cli" -type f -name nsh -perm -111 | head -n 1)"
+          if [ -z "$NSH_BIN" ]; then
+            echo "::error::未找到解压后的 nsh 可执行文件"
+            find "$HOME/.nsh-cli" -maxdepth 3
+            exit 1
+          fi
+          echo "$(dirname "$NSH_BIN")" >> "$GITHUB_PATH"
+          "$NSH_BIN" --version
+
+      - name: Check project and run tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/lint-static.mjs
+          nsh check
+          cargo test --manifest-path ext/curio-native/Cargo.toml
+
+      - name: Package macOS App & DMG
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.meta.outputs.version }}"
+          rm -rf dist
+          mkdir -p dist/macos dist/releases
+
+          nsh package \
+            --target macos \
+            --arch arm64 \
+            --app-version "$VERSION" \
+            --sign - \
+            -o dist/macos
+
+          APP_PATH="$(find dist/macos -maxdepth 2 -name '*.app' | head -n 1)"
+          if [ -z "$APP_PATH" ]; then
+            echo "::error::未找到打包生成的 .app 产物"
+            ls -la dist/macos
+            exit 1
+          fi
+
+          DMG_STAGE="dist/dmg-stage"
+          mkdir -p "$DMG_STAGE"
+          cp -R "$APP_PATH" "$DMG_STAGE/Curio.app"
+          ln -s /Applications "$DMG_STAGE/Applications"
+
+          DMG_OUT="dist/releases/curio-${VERSION}-macos-arm64.dmg"
+          hdiutil create \
+            -volname "Curio" \
+            -srcfolder "$DMG_STAGE" \
+            -ov \
+            -format UDZO \
+            "$DMG_OUT"
+
+          (cd dist/releases && shasum -a 256 "curio-${VERSION}-macos-arm64.dmg" > "curio-${VERSION}-macos-arm64.dmg.sha256")
+          ls -lh dist/releases
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-release
+          path: dist/releases/*
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows (x64)
+    needs: meta
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ext/curio-native
+
+      - name: Install NSH CLI (${{ env.NSH_VERSION }})
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $installDir = "$env:USERPROFILE\.nsh-cli"
+          New-Item -ItemType Directory -Force -Path $installDir | Out-Null
+          $zipPath = "$env:TEMP\nsh-windows-x86_64.zip"
+          Invoke-WebRequest -Uri "https://github.com/longbridge/nsh/releases/download/v$env:NSH_VERSION/nsh-windows-x86_64.zip" -OutFile $zipPath
+          Expand-Archive -Path $zipPath -DestinationPath $installDir -Force
+          $nshExe = Get-ChildItem -Path $installDir -Filter "nsh.exe" -Recurse | Select-Object -First 1
+          if (-not $nshExe) {
+            Get-ChildItem -Path $installDir -Recurse -Depth 2
+            throw "未找到解压后的 nsh.exe 可执行文件"
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $nshExe.DirectoryName
+          & $nshExe.FullName --version
+
+      - name: Check project
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          nsh check
+
+      - name: Package Windows ZIP
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = "${{ needs.meta.outputs.version }}"
+          if (Test-Path dist) { Remove-Item -Recurse -Force dist }
+          New-Item -ItemType Directory -Force -Path dist/windows, dist/releases | Out-Null
+
+          nsh package `
+            --target windows `
+            --app-version $version `
+            -o dist/windows
+
+          $zipFile = Get-ChildItem -Path dist/windows -Filter "*.zip" -Recurse | Select-Object -First 1
+          if (-not $zipFile) {
+            throw "未找到打包生成的 Windows .zip 产物"
+          }
+
+          $outName = "curio-$version-windows-x64.zip"
+          $outPath = Join-Path "dist/releases" $outName
+          Copy-Item -Path $zipFile.FullName -Destination $outPath -Force
+          $hash = (Get-FileHash -Path $outPath -Algorithm SHA256).Hash.ToLower()
+          "$hash  $outName" | Out-File -FilePath "$outPath.sha256" -Encoding ascii -NoNewline
+          Get-ChildItem dist/releases
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release
+          path: dist/releases/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [meta, build-macos, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-release
+          path: dist/releases
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-release
+          path: dist/releases
+
+      - name: List release files
+        run: ls -lh dist/releases
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.meta.outputs.tag }}
+          name: Curio v${{ needs.meta.outputs.version }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/releases/curio-${{ needs.meta.outputs.version }}-macos-arm64.dmg
+            dist/releases/curio-${{ needs.meta.outputs.version }}-macos-arm64.dmg.sha256
+            dist/releases/curio-${{ needs.meta.outputs.version }}-windows-x64.zip
+            dist/releases/curio-${{ needs.meta.outputs.version }}-windows-x64.zip.sha256
