@@ -2,10 +2,11 @@
 // [OUTPUT]: 导出 CurioApp（Curio 参考素材库主工作台：默认隐藏右栏的极简岛屿壳层、画布原地共享元素放大舞台与完整快捷键，含 ⌘O 导入与 ⌘, 设置；灵动岛由独立常驻 Go Panel 承载）
 // [POS]: curio/ 的顶层页面入口，由根 App.tsx 默认挂载。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
-import { effect, Keyboard, keymap, signal, Text, View, type Bounds } from "nsh";
+import { effect, Keyboard, keymap, signal, Text, View, type Bounds, type InputRef } from "nsh";
 import { ResizablePanel, ResizablePanelGroup } from "nsh/base";
 import { titleBar } from "nsh/desktop";
 import { ThemeScope } from "./native/theme-scope";
+import { publishRecentThumbUris, registerAppMenuActions } from "./native/window-state";
 import { CommandPalette, type CommandEntryItem } from "../components/ui/command";
 import { Icon } from "../components/ui/icon";
 import { dismissInputFocus } from "../components/ui/input";
@@ -40,8 +41,30 @@ export function CurioApp() {
   const store = createCurioStore();
   const windowDragActive = signal(false);
   const stageBounds = signal<Bounds>({ origin: { x: 240, y: 6 }, size: { width: 1180, height: 888 } });
+  let searchInputRef: InputRef | null = null;
   const inReviewPage = () => store.activeNav() === "sys:to_review";
-  const inspectorVisible = () => inReviewPage() || store.inspectorOpen();
+
+  registerAppMenuActions({
+    openSettings: (tab = "library") => store.openSettings(tab),
+    openImport: () => store.importDialogOpen.set(true),
+    openQuickJump: () => store.jumpPaletteOpen.set(true),
+    toggleSidebar: () => store.sidebarOpen.set(!store.sidebarOpen()),
+    importDroppedUris: (uris) => store.importDroppedUris(uris),
+    importFromClipboard: () => store.importFromClipboard(),
+    captureScreenRegion: () => store.captureScreenRegion(),
+    importLocalFiles: () => store.importLocalFiles(),
+  });
+
+  // 实时把最近 3 张素材缩略图同步给灵动岛扇形预览（零磁盘轮询）
+  effect(() => {
+    const uris = store
+      .items()
+      .filter((it) => it.thumbUri || it.previewUri)
+      .slice(0, 3)
+      .map((it) => it.thumbUri || it.previewUri);
+    publishRecentThumbUris(uris);
+  });
+  const inspectorVisible = () => store.inspectorOpen();
 
   const openDetailFromCard = (itemId: string, card?: CardClickOrigin) => {
     if (!card) {
@@ -57,13 +80,13 @@ export function CurioApp() {
     store.openDetail(itemId, { dx, dy, scale });
   };
 
-  // 全局快捷键：⌘V 粘贴直存、⌘O 导入素材、⌘, 设置、Space 原地放大、⌘+/⌘-/⌘0 缩放、⌘J 跳转、⌘K 工具、⇧⌘S 筛选、I 右栏、←/→ 切图、Esc 返回
+  // 全局快捷键：mod+V 粘贴直存、mod+O 导入素材、mod+, 设置、Space 原地放大、mod+=/mod+-/mod+0 缩放、mod+F 搜索、mod+J 跳转、mod+K 工具、⇧mod+S 筛选、I 右栏、←/→ 切图、Esc 返回
   effect(() => {
     return keymap.bind(
       {
-        "cmd+v": () => void store.importFromClipboard(),
-        "cmd+o": () => store.importDialogOpen.set(true),
-        "cmd+,": () => store.openSettings("vlm"),
+        "mod+v": () => void store.importFromClipboard(),
+        "mod+o": () => store.importDialogOpen.set(true),
+        "mod+,": () => store.openSettings("vlm"),
         space: () => {
           if (store.detailOpen()) {
             store.closeDetail();
@@ -71,40 +94,45 @@ export function CurioApp() {
             store.openDetail(store.selectedItem()!.id, null);
           }
         },
-        "cmd+=": () => {
+        "mod+=": () => {
           if (store.detailOpen()) {
             store.detailZoom.update((z) => Math.min(3, +(z + 0.25).toFixed(2)));
           } else {
             store.galleryScale.update((v) => Math.min(100, v + 15));
           }
         },
-        "cmd+-": () => {
+        "mod+-": () => {
           if (store.detailOpen()) {
             store.detailZoom.update((z) => Math.max(0.5, +(z - 0.25).toFixed(2)));
           } else {
             store.galleryScale.update((v) => Math.max(0, v - 15));
           }
         },
-        "cmd+0": () => {
+        "mod+0": () => {
           if (store.detailOpen()) {
             store.detailZoom.set(1);
           } else {
             store.galleryScale.set(50);
           }
         },
-        "cmd+j": () => store.jumpPaletteOpen.set(!store.jumpPaletteOpen()),
-        "cmd+k": () => {
+        "mod+f": () => {
+          if (!store.detailOpen() && searchInputRef) {
+            searchInputRef.focus();
+          } else {
+            store.jumpPaletteOpen.set(true);
+          }
+        },
+        "mod+j": () => store.jumpPaletteOpen.set(!store.jumpPaletteOpen()),
+        "mod+k": () => {
           if (inReviewPage()) return;
           store.inspectorOpen.set(true);
           store.inspectorTab.set("tools");
         },
-        "shift+cmd+s": () => {
-          if (inReviewPage()) return;
+        "shift+mod+s": () => {
           store.filterOpen.set(!store.filterOpen());
         },
         i: () => {
-          if (inReviewPage()) return;
-          if (store.detailOpen() || store.inspectorOpen()) {
+          if (inReviewPage() || store.detailOpen() || store.inspectorOpen()) {
             store.inspectorOpen.set(!store.inspectorOpen());
           }
         },
@@ -154,6 +182,7 @@ export function CurioApp() {
   const paletteItems = (): CommandEntryItem[] => {
     if (!store.jumpPaletteOpen()) return [];
     const entries: CommandEntryItem[] = [];
+    const folderNameById = new Map(store.folders().map((f) => [f.id, f.name]));
     for (const [k, titleKey] of Object.entries(NAV_TITLE_KEYS)) {
       entries.push({ id: k, label: t(titleKey), icon: "layout-grid", group: t("nav.group.views") });
     }
@@ -163,13 +192,37 @@ export function CurioApp() {
         label: f.source === "ai" ? `${f.name} · AI` : f.name,
         icon: f.source === "ai" ? "sparkles" : "folder",
         group: t("nav.group.folders"),
+        keywords: [f.name],
       });
     }
     for (const tag of store.allTags()) {
-      entries.push({ id: `tag:${tag}`, label: `#${tag}`, icon: "tag", group: t("nav.group.tags") });
+      entries.push({
+        id: `tag:${tag}`,
+        label: `#${tag}`,
+        icon: "tag",
+        group: t("nav.group.tags"),
+        keywords: [tag],
+      });
     }
     for (const it of store.items()) {
-      entries.push({ id: `item:${it.id}`, label: it.title, icon: "image", group: t("nav.group.items") });
+      const fnames = it.folderIds.map((fid) => folderNameById.get(fid) ?? "").filter(Boolean);
+      const tagPreview = it.tags.slice(0, 3).map((tg) => `#${tg}`).join(" ");
+      entries.push({
+        id: `item:${it.id}`,
+        label: it.title,
+        description: tagPreview ? `${it.format} · ${tagPreview}` : it.format,
+        icon: it.kind === "video" ? "video" : it.kind === "model" ? "box" : "image",
+        group: t("nav.group.items"),
+        keywords: [
+          it.format,
+          it.kind,
+          ...it.tags,
+          ...it.suggestedTags,
+          ...fnames,
+          ...(it.summary ? [it.summary] : []),
+          ...(it.note ? [it.note] : []),
+        ],
+      });
     }
     return entries;
   };
@@ -291,12 +344,15 @@ export function CurioApp() {
                     count={store.visibleItems().length}
                     sidebarOpen={store.sidebarOpen()}
                     onToggleSidebar={() => store.sidebarOpen.set(true)}
+                    searchInputRef={(r) => {
+                      searchInputRef = r;
+                    }}
                   />
                   <View
                     onPressDown={dismissInputFocus}
                     style={{ flex: 1, minHeight: 0, minWidth: 0, flexDirection: "column" }}
                   >
-                    {!inReviewPage() && store.filterOpen() ? <FilterBar store={store} /> : null}
+                    {store.filterOpen() ? <FilterBar store={store} /> : null}
                     <MasonryGrid store={store} onOpenDetail={openDetailFromCard} />
                     <BottomBar store={store} />
                   </View>
@@ -356,6 +412,8 @@ export function CurioApp() {
           <CommandPalette
             open={store.jumpPaletteOpen()}
             onOpenChange={(o) => store.jumpPaletteOpen.set(o)}
+            shortcut={false}
+            placeholder={t("topbar.searchPlaceholder")}
             items={paletteItems()}
             onSelect={handlePaletteSelect}
           />

@@ -1,8 +1,9 @@
 {
   "name": "Curio",
   "id": "dev.curio.app",
-  "version": "0.1.0",
-  "build": 1,
+  "version": "0.2.0",
+  "build": 2,
+  "singleInstance": true,
   "entry": "App.tsx",
   "icon": "assets/icon.png",
   "capabilities": {

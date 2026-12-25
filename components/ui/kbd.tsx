@@ -7,7 +7,6 @@ import { cn } from "./utils";
 import { MOTION } from "./motion";
 
 export function Kbd(props: { class?: string; children?: JSX.Element }) {
-  const child = props.children;
   return (
     <View
       class={cn(
@@ -16,10 +15,10 @@ export function Kbd(props: { class?: string; children?: JSX.Element }) {
         props.class,
       )}
     >
-      {typeof child === "string" || typeof child === "number" ? (
-        <Text class="font-medium text-muted-foreground text-xs">{String(child)}</Text>
+      {typeof props.children === "string" || typeof props.children === "number" ? (
+        <Text class="font-medium text-muted-foreground text-xs">{String(props.children)}</Text>
       ) : (
-        child
+        props.children
       )}
     </View>
   );

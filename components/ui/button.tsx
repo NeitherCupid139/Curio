@@ -171,16 +171,18 @@ function buttonRoot(props: ButtonProps, face: boolean) {
   const disabledOf = () => Boolean(props.loading || props.disabled);
   const iconColorOf = () =>
     VARIANT_ICON_TOKEN[variantOf()] ? token(VARIANT_ICON_TOKEN[variantOf()] as never) : "#ffffff";
-  const iconPx = props.iconSize ?? SIZE_ICON[sizeOf()];
-  const child = props.children;
-  const labelText = (c: string | number) => (
-    <Text class={cn("font-medium", VARIANT_TEXT[variantOf()], SIZE_TEXT[sizeOf()])}>{String(c)}</Text>
-  );
-  const label = Array.isArray(child)
-    ? child.map((c: string | number | JSX.Element) => (typeof c === "string" || typeof c === "number" ? labelText(c) : c))
-    : typeof child === "string" || typeof child === "number"
-      ? labelText(child)
-      : child;
+  const iconPxOf = () => props.iconSize ?? SIZE_ICON[sizeOf()];
+  const renderLabel = () => {
+    const child = props.children;
+    const labelText = (c: string | number) => (
+      <Text class={cn("font-medium", VARIANT_TEXT[variantOf()], SIZE_TEXT[sizeOf()])}>{String(c)}</Text>
+    );
+    return Array.isArray(child)
+      ? child.map((c: string | number | JSX.Element) => (typeof c === "string" || typeof c === "number" ? labelText(c) : c))
+      : typeof child === "string" || typeof child === "number"
+        ? labelText(child)
+        : child;
+  };
   return (
     <View
       role={face ? undefined : "button"}
@@ -205,13 +207,13 @@ function buttonRoot(props: ButtonProps, face: boolean) {
     >
       <View class="flex-row items-center justify-center gap-2" classList={{ "opacity-0": Boolean(props.loading) }}>
         {props.icon ? (
-          <Icon name={props.icon} size={iconPx} color={iconColorOf()} style={{ opacity: 0.8, marginHorizontal: -2 }} />
+          <Icon name={props.icon} size={iconPxOf()} color={iconColorOf()} style={{ opacity: 0.8, marginHorizontal: -2 }} />
         ) : null}
-        {label}
+        {renderLabel()}
       </View>
       {props.loading ? (
         <View class="pointer-events-none absolute inset-0 items-center justify-center">
-          <Spinner size={iconPx} color={iconColorOf()} />
+          <Spinner size={iconPxOf()} color={iconColorOf()} />
         </View>
       ) : null}
     </View>

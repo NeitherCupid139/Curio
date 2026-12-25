@@ -7,10 +7,9 @@ import { cn } from "./utils";
 import { MOTION } from "./motion";
 
 export function Label(props: { class?: string; children?: JSX.Element }) {
-  const child = props.children;
   return (
     <Text class={cn("font-medium leading-4 text-foreground text-sm transition", MOTION.quick.className, props.class)}>
-      {typeof child === "string" || typeof child === "number" ? String(child) : child}
+      {typeof props.children === "string" || typeof props.children === "number" ? String(props.children) : props.children}
     </Text>
   );
 }

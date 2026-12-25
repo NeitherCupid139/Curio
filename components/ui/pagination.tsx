@@ -40,7 +40,6 @@ export interface PaginationLinkProps {
 }
 
 export function PaginationLink(props: PaginationLinkProps) {
-  const child = props.children;
   return (
     <View
       role="button"
@@ -62,10 +61,10 @@ export function PaginationLink(props: PaginationLinkProps) {
         props.class,
       )}
     >
-      {typeof child === "string" || typeof child === "number" ? (
-        <Text class="text-sm font-medium text-foreground">{String(child)}</Text>
+      {typeof props.children === "string" || typeof props.children === "number" ? (
+        <Text class="text-sm font-medium text-foreground">{String(props.children)}</Text>
       ) : (
-        child
+        props.children
       )}
     </View>
   );

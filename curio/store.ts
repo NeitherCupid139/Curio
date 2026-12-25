@@ -75,7 +75,7 @@ const searchTextCache = new WeakMap<ReferenceItem, string>();
 function baseSearchTextForItem(i: ReferenceItem): string {
   const cached = searchTextCache.get(i);
   if (cached !== undefined) return cached;
-  const text = `${i.title} ${i.summary} ${i.note} ${i.sourceUrl} ${i.format} ${i.tags.join(" ")} ${i.suggestedTags.join(" ")}`.toLowerCase();
+  const text = `${i.title} ${i.summary} ${i.note} ${i.sourceUrl} ${i.format} ${i.kind} ${i.tags.join(" ")} ${i.suggestedTags.join(" ")} ${i.suggestedFolder}`.toLowerCase();
   searchTextCache.set(i, text);
   return text;
 }
@@ -387,12 +387,13 @@ export function createCurioStore() {
     queueMicrotask(() => {
       if (nav === "sys:to_review") {
         inspectorTab.set("info");
+        inspectorOpen.set(true);
       } else if (prev === "sys:to_review" && !detailOpen()) {
         inspectorOpen.set(false);
       }
     });
   });
-  const reviewViewMode = signal<"deck" | "grid">("deck");
+  const reviewViewMode = signal<"deck" | "grid">("grid");
   const detailOpen = signal(false);
   const detailZoom = signal(1);
   const heroOrigin = signal<{ dx: number; dy: number; scale: number } | null>(null);
@@ -414,7 +415,8 @@ export function createCurioStore() {
 
   let saveTimer: ReturnType<typeof setTimeout> | null = null;
   let savingInFlight = false;
-  let lastKnownLibVersion = 0;
+  let hydrated = false;
+  let lastKnownLibVersion = Number(libraryVersion()) || 0;
   let detailOpenAnimPending = false;
 
   const snapshotState = (): LibraryState => ({
@@ -429,6 +431,8 @@ export function createCurioStore() {
     themeId: themeId(),
     locale: locale(),
     onboardingCompleted: onboardingCompleted(),
+    cardMinimal: cardMinimal(),
+    layoutMode: layoutMode(),
   });
 
   const schedulePersist = () => {
@@ -482,12 +486,24 @@ export function createCurioStore() {
         if (parsed.state.backup) {
           backupConfig.set(normalizeBackupConfig(parsed.state.backup));
         }
+        if (parsed.state.vlm) {
+          vlmConfig.set(normalizeVLMConfig(parsed.state.vlm));
+        }
+        if (parsed.state.libraryName) {
+          libraryName.set(parsed.state.libraryName);
+        }
+        if (parsed.state.libraryRoot) {
+          libRoot.set(parsed.state.libraryRoot);
+        }
+        if (typeof parsed.state.cardMinimal === "boolean") {
+          cardMinimal.set(parsed.state.cardMinimal);
+        }
+        if (parsed.state.layoutMode === "masonry" || parsed.state.layoutMode === "grid" || parsed.state.layoutMode === "list") {
+          layoutMode.set(parsed.state.layoutMode);
+        }
         if (hadLegacySeed || cleanedItems.length > 0 || cleanedFolders.length > 0) {
-          libraryName.set(parsed.state.libraryName || "Curio 素材库");
-          libRoot.set(parsed.state.libraryRoot || rootPath);
           items.set(cleanedItems);
           folders.set(cleanedFolders);
-          if (parsed.state.vlm) vlmConfig.set(normalizeVLMConfig(parsed.state.vlm));
         }
         const doneOnboarding =
           parsed.state.onboardingCompleted !== undefined
@@ -513,10 +529,20 @@ export function createCurioStore() {
         onboardingOpen.set(true);
         schedulePersist();
       }
+      hydrated = true;
     })
-    .catch(() => {});
+    .catch(() => {
+      hydrated = true;
+    });
 
-  // 事件驱动监听 libraryVersion 变化（零定时器、零空闲 JS VM 唤醒），毫秒级接收独立常驻灵动岛/菜单栏存入的素材
+  // 持久化纯图模式与排布偏好（仅在启动加载完成后生效）
+  effect(() => {
+    void cardMinimal();
+    void layoutMode();
+    if (hydrated) schedulePersist();
+  });
+
+  // 事件驱动监听 libraryVersion 变化（零空闲 JS VM 唤醒），毫秒级接收独立常驻灵动岛/菜单栏或外部 MCP 写入的素材
   const startLibrarySyncLoop = () => {
     void (async () => {
       while (true) {
@@ -527,7 +553,10 @@ export function createCurioStore() {
           return;
         }
         if (nextVer === lastKnownLibVersion) continue;
-        if (saveTimer || savingInFlight) continue;
+        if (saveTimer || savingInFlight) {
+          await sleepMs(350);
+          continue;
+        }
         lastKnownLibVersion = nextVer;
         try {
           const raw = await loadLibrary();
@@ -638,11 +667,7 @@ export function createCurioStore() {
       const i = src[idx];
       if (nav === "sys:uncategorized" && i.folderIds.length !== 0) continue;
       if (nav === "sys:untagged" && i.tags.length !== 0) continue;
-      if (nav === "sys:to_review") {
-        if (i.reviewStatus !== "pending") continue;
-        list.push(i);
-        continue;
-      }
+      if (nav === "sys:to_review" && i.reviewStatus !== "pending") continue;
       if (dupHashes && !dupHashes.has(i.sha256)) continue;
       if (targetFid && !i.folderIds.includes(targetFid)) continue;
 
@@ -836,19 +861,22 @@ export function createCurioStore() {
   const tryRenameManagedFile = async (
     current: ReferenceItem,
     nextTitle: string,
-  ): Promise<Pick<ReferenceItem, "filePath" | "previewUri" | "versions"> | null> => {
+  ): Promise<Pick<ReferenceItem, "filePath" | "previewUri" | "thumbUri" | "versions"> | null> => {
     if (!vlmConfig().autoRenameFiles || current.importMode !== "copy" || !current.filePath) {
       return null;
     }
     try {
       const renamedRaw = await renameManagedFile(current.filePath, nextTitle);
-      const renamed = JSON.parse(renamedRaw || "{}") as { filePath?: string; previewUri?: string };
+      const renamed = JSON.parse(renamedRaw || "{}") as { filePath?: string; previewUri?: string; thumbUri?: string };
       if (renamed.filePath && renamed.filePath !== current.filePath) {
         const oldPath = current.filePath;
         const keepTieredPreview = Boolean(current.previewUri && current.previewUri.includes("_preview."));
+        const nextPreview = keepTieredPreview ? current.previewUri : (renamed.previewUri || `file://${renamed.filePath}`);
+        const keepSeparateThumb = Boolean(current.thumbUri && !current.thumbUri.endsWith(oldPath.split(/[\\/]/).pop() || ""));
         return {
           filePath: renamed.filePath,
-          previewUri: keepTieredPreview ? current.previewUri : (renamed.previewUri || `file://${renamed.filePath}`),
+          previewUri: nextPreview,
+          thumbUri: keepSeparateThumb ? current.thumbUri : (renamed.thumbUri || nextPreview),
           versions: current.versions.map((v) =>
             v.filePath === oldPath ? { ...v, filePath: renamed.filePath! } : v,
           ),
@@ -1282,15 +1310,17 @@ export function createCurioStore() {
   };
 
   const acceptAllPendingInLibrary = () => {
-    const pending = items().filter((i) => i.reviewStatus === "pending");
+    const source = activeNav() === "sys:to_review" ? visibleItems() : items();
+    const pending = source.filter((i) => i.reviewStatus === "pending");
+    if (pending.length === 0) return;
     for (const it of pending) {
       acceptAllPendingForItem(it.id);
     }
     toastManager.add({ title: t("toast.acceptedAllPending", { count: pending.length }), type: "success" });
   };
 
-  const ingestImportedItems = async (imported: ReferenceItem[]) => {
-    if (!imported || imported.length === 0) return;
+  const ingestImportedItems = async (imported: ReferenceItem[]): Promise<number> => {
+    if (!imported || imported.length === 0) return 0;
     const existing = items();
     const existingByHash = new Map<string, ReferenceItem>();
     for (const cur of existing) {
@@ -1323,7 +1353,7 @@ export function createCurioStore() {
         description: firstDupExisting ? t("toast.dupExisting", { title: firstDupExisting.title }) : undefined,
         type: "info",
       });
-      return;
+      return 0;
     }
     items.update((list) => [...fresh, ...list]);
     schedulePersist();
@@ -1334,108 +1364,105 @@ export function createCurioStore() {
     toastManager.add({ title: label, type: "success" });
     if (vlmConfig().autoClassify && isVLMReady(vlmConfig())) {
       const local = isLocalBaseUrl(vlmConfig().baseUrl);
-      await runPaced(fresh.slice(0, 6), { limit: local ? 2 : 1, gapMs: local ? 0 : 750 }, async (it) => {
+      void runPaced(fresh.slice(0, 6), { limit: local ? 2 : 1, gapMs: local ? 0 : 750 }, async (it) => {
         const status = await classifyItemWithAI(it.id);
         return status !== "rate_limited";
       });
     }
+    return fresh.length;
   };
 
-  const importDroppedUris = async (uris: string[]) => {
-    if (!uris || uris.length === 0) return;
+  const importDroppedUris = async (uris: string[]): Promise<number> => {
+    if (!uris || uris.length === 0) return 0;
     try {
       const raw = await importFromPaths(JSON.stringify(uris), vlmConfig().importCopyFiles);
       const list = JSON.parse(raw || "[]") as ReferenceItem[];
       if (list.length === 0) {
         toastManager.add({ title: t("toast.noSupportedImage"), type: "info" });
-        return;
+        return 0;
       }
-      await ingestImportedItems(list);
+      return await ingestImportedItems(list);
     } catch (err) {
       const msg = String(err instanceof Error ? err.message : err);
       toastManager.add({ title: t("toast.dropFailed"), description: msg, type: "error" });
+      return 0;
     }
   };
 
-  const importLocalFiles = async () => {
+  const importLocalFiles = async (): Promise<number> => {
     try {
       const raw = await pickAndImportFiles(vlmConfig().importCopyFiles);
       const list = JSON.parse(raw || "[]") as ReferenceItem[];
-      await ingestImportedItems(list);
+      return await ingestImportedItems(list);
     } catch (err) {
       toastManager.add({ title: t("toast.importFilesFailed"), description: String(err), type: "error" });
+      return 0;
     }
   };
 
-  const importLocalFolder = async () => {
+  const importLocalFolder = async (): Promise<number> => {
     try {
       const raw = await pickAndImportFolder(vlmConfig().importCopyFiles);
       const list = JSON.parse(raw || "[]") as ReferenceItem[];
-      await ingestImportedItems(list);
+      return await ingestImportedItems(list);
     } catch (err) {
       toastManager.add({ title: t("toast.importFolderFailed"), description: String(err), type: "error" });
+      return 0;
     }
   };
 
-  const importFromClipboard = async () => {
+  const importFromClipboard = async (): Promise<number> => {
     try {
-      // 1. 先检查系统文件列表（Finder 复制的图片文件）
+      // 1. 先检查系统文件列表（Finder 复制的图片/视频/3D/Figma 文件）
       const files = await Clipboard.readFiles();
       if (files && files.length > 0) {
         const raw = await importFromPaths(JSON.stringify(files), vlmConfig().importCopyFiles);
         const list = JSON.parse(raw || "[]") as ReferenceItem[];
         if (list.length > 0) {
-          await ingestImportedItems(list);
-          return;
+          return await ingestImportedItems(list);
         }
       }
-      // 2. 检查 macOS 原生剪贴板位图（截图 / 浏览器右键复制图片）
-      const nativeImgRaw = await importClipboardImage();
-      if (nativeImgRaw) {
-        const item = JSON.parse(nativeImgRaw) as ReferenceItem;
-        await ingestImportedItems([item]);
-        return;
-      }
-      // 3. 回退 NSGo Clipboard.readImage()
+      // 2. 检查系统剪贴板位图（截图 / 浏览器右键复制图片，支持 data:、file:// 与内部 fetchable URL）
       const clipImg = await Clipboard.readImage();
       if (clipImg?.url) {
-        const raw = clipImg.url.startsWith("data:image/")
-          ? await importDataURI(clipImg.url, "")
-          : await importFromPaths(JSON.stringify([clipImg.url]), vlmConfig().importCopyFiles);
+        const raw = await importClipboardImage(clipImg.url);
         if (raw) {
           const parsed = JSON.parse(raw);
           const list = Array.isArray(parsed) ? (parsed as ReferenceItem[]) : [parsed as ReferenceItem];
           if (list.length > 0) {
-            await ingestImportedItems(list);
-            return;
+            return await ingestImportedItems(list);
           }
         }
       }
-      // 4. 检查剪贴板文本中的链接（自动从整段分享文案中提取 URL，支持 X 视频、Figma、图片/视频直链）
+      // 3. 检查剪贴板文本中的链接（自动从整段分享文案中提取 URL，支持图片/视频/Figma 直链）
       const text = (await Clipboard.readText()).trim();
       const urlMatch = text.match(/https?:\/\/[^\s"'<>]+/);
       const extractedUrl = urlMatch ? urlMatch[0].replace(/[.,;!?)\]}>，。！？）】》]+$/, "") : "";
       if (extractedUrl) {
         const raw = await importFromURL(extractedUrl);
         const item = JSON.parse(raw) as ReferenceItem;
-        await ingestImportedItems([item]);
-        return;
+        return await ingestImportedItems([item]);
       }
       toastManager.add({ title: t("toast.clipboardNoContent"), type: "info" });
+      return 0;
     } catch (err) {
       const msg = String(err instanceof Error ? err.message : err);
       toastManager.add({ title: t("toast.clipboardFailed"), description: msg, type: "error" });
+      return 0;
     }
   };
 
-  const captureScreenRegion = async () => {
+  const captureScreenRegion = async (): Promise<number> => {
     try {
       const raw = await captureRegion();
-      if (!raw) return;
-      const item = JSON.parse(raw) as ReferenceItem;
-      await ingestImportedItems([item]);
+      if (!raw) return 0;
+      const parsed = JSON.parse(raw);
+      const list = Array.isArray(parsed) ? (parsed as ReferenceItem[]) : [parsed as ReferenceItem];
+      if (list.length === 0) return 0;
+      return await ingestImportedItems(list);
     } catch (err) {
       toastManager.add({ title: t("toast.captureFailed"), description: String(err), type: "error" });
+      return 0;
     }
   };
 
@@ -1467,15 +1494,35 @@ export function createCurioStore() {
         items.update((list) => [created, ...list]);
         selectedId.set(created.id);
       } else if (res.version) {
+        // 首次创建新版本时，自动将原图保存为基线快照，便于在顶栏版本历史中随时回溯原图
+        const existingVersions = target.versions ?? [];
+        const baseVersions =
+          existingVersions.length === 0 && target.filePath
+            ? [
+                {
+                  id: `orig_${target.id}`,
+                  label: locale().startsWith("zh") ? "原图" : "Original",
+                  filePath: target.filePath,
+                  format: target.format,
+                  width: target.width,
+                  height: target.height,
+                  sizeBytes: target.sizeBytes,
+                  createdAt: target.addedAt,
+                },
+              ]
+            : existingVersions;
         updateItem(target.id, {
           filePath: res.filePath,
           previewUri: res.previewUri,
-          thumbUri: res.thumbUri ?? "",
+          thumbUri: res.thumbUri || res.previewUri,
           format: res.format,
+          ...(res.mimeType ? { mimeType: res.mimeType } : {}),
+          ...(res.sha256 ? { sha256: res.sha256 } : {}),
+          ...(res.colors && res.colors.length > 0 ? { colors: res.colors } : {}),
           width: res.width,
           height: res.height,
           sizeBytes: res.afterBytes,
-          versions: [res.version, ...target.versions],
+          versions: [res.version, ...baseVersions],
         });
       }
       schedulePersist();
@@ -1499,10 +1546,11 @@ export function createCurioStore() {
 
 
   const restoreVersion = (itemId: string, v: ItemVersion) => {
+    const uri = v.filePath.startsWith("file://") ? v.filePath : `file://${v.filePath}`;
     updateItem(itemId, {
       filePath: v.filePath,
-      previewUri: "file://" + v.filePath,
-      thumbUri: "",
+      previewUri: uri,
+      thumbUri: uri,
       format: v.format,
       width: v.width,
       height: v.height,
@@ -1654,8 +1702,14 @@ export function createCurioStore() {
         clearTimeout(saveTimer);
         saveTimer = null;
       }
-      await saveLibrary(JSON.stringify(snapshotState()));
-      const raw = await runCloudBackup(cfg.targetPath);
+      savingInFlight = true;
+      try {
+        await saveLibrary(JSON.stringify(snapshotState()));
+        lastKnownLibVersion = Number(libraryVersion()) || lastKnownLibVersion;
+      } finally {
+        savingInFlight = false;
+      }
+      const raw = await runCloudBackup(cfg.targetPath, JSON.stringify(cfg));
       const res = JSON.parse(raw) as BackupResult;
       const msg = t("toast.backupSummary", { items: res.itemCount, copied: res.copiedFiles, skipped: res.skippedFiles });
       backupConfig.update((c) =>

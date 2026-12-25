@@ -12,6 +12,9 @@ cargo test --manifest-path ext/curio-native/Cargo.toml
 
 if [ "$TARGET" = "macos" ]; then
   nsh package --target macos --arch arm64 --app-version "$VERSION" --sign - -o dist/macos
+  mkdir -p dist/releases
+  bash scripts/package-dmg.sh "dist/macos/Curio.app" "dist/releases/curio-${VERSION}-macos-arm64.dmg" "Curio"
+  (cd dist/releases && shasum -a 256 "curio-${VERSION}-macos-arm64.dmg" > "curio-${VERSION}-macos-arm64.dmg.sha256")
 else
   nsh package --target "$TARGET" --app-version "$VERSION" -o "dist/$TARGET"
 fi

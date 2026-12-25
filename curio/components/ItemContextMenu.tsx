@@ -49,8 +49,12 @@ export function ItemContextMenu(props: {
       return;
     }
     try {
-      await copyImageToClipboard(src);
-      toastManager.add({ title: t("menu.copiedImage"), type: "info" });
+      const ok = await copyImageToClipboard(src);
+      if (ok) {
+        toastManager.add({ title: t("menu.copiedImage"), type: "info" });
+      } else {
+        toastManager.add({ title: t("menu.copyImageFailed"), type: "error" });
+      }
     } catch (err) {
       toastManager.add({ title: String(err instanceof Error ? err.message : err), type: "error" });
     }

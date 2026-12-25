@@ -1,16 +1,24 @@
-// [INPUT]: 依赖 nsgo 的 effect/keymap/signal/Text/token/View、curio/native 的 ModelViewport/getModelInfo/modelViewportSetPreset/modelViewportZoom/modelViewportSetWireframe/modelViewportSetClay/openExternalURL、components/ui 的 Button/Icon/Tooltip、../i18n 与 ../theme
-// [OUTPUT]: 导出 ModelViewer（100% 纯 Go 原生 GPU 3D 查看器：基于 nsgo-game + nsgo/gpu 硬件 4× MSAA 与 Studio IBL PBR 渲染，原生拖拽轨道旋转、滚轮缩放、预设视角、白模/线框切换与几何统计，零 WebView）
-// [POS]: curio/components 的内置 3D 模型预览器，由 ImageDetailStage 在打开 .glb/.gltf/.obj/.stl/.usdz 素材时挂载。
+// [INPUT]: 依赖 nsh 的 effect/keymap/PanResponder/signal/Text/token/View、curio/native 的 ModelViewport(gpuView)/getModelInfo/modelViewport* 与 openExternalURL、components/ui 的 Button/Icon/Tooltip、../i18n 与 ../theme
+// [OUTPUT]: 导出 ModelViewer（原生 NSH GPU View + wgpu 4× MSAA 3D 查看器：Studio IBL PBR / 白模 / 抗锯齿线框、拖拽轨道旋转、Shift 拖拽平移、滚轮与捏合缩放、预设视角与几何统计）
+// [POS]: curio/components 的内置 3D 模型预览器，由 ImageDetailStage 在打开 .glb/.gltf/.obj/.stl 素材时挂载。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
-import { effect, keymap, signal, Text, token, View } from "nsh";
+import { effect, keymap, PanResponder, signal, Text, token, View } from "nsh";
 import {
   getModelInfo,
   ModelViewport,
+  modelViewportMode,
+  modelViewportPanX,
+  modelViewportPanY,
+  modelViewportPitch,
   modelViewportSetClay,
   modelViewportSetPreset,
   modelViewportSetWireframe,
+  modelViewportSetZoom,
+  modelViewportYaw,
   modelViewportZoom,
-  openExternalURL,
+  modelViewportZoomLevel,
+  openLocalPath,
+  type ModelViewportStatusEvent,
 } from "../native";
 import { Button } from "../../components/ui/button";
 import { Icon } from "../../components/ui/icon";
@@ -34,37 +42,31 @@ export function ModelViewer(props: {
   format: string;
   onZoomIn?: () => void;
   onZoomOut?: () => void;
+  onZoomChange?: (zoom: number) => void;
   onResetZoom?: () => void;
 }) {
   const stats = signal<ModelInfoResult | null>(null);
-  const wireframe = signal(false);
-  const clay = signal(false);
+  const loadError = signal("");
+  const wireframe = () => modelViewportMode() === "wireframe";
+  const clay = () => modelViewportMode() === "clay";
 
-  // 切换模型文件时重置状态并异步拉取几何统计
+  // 切换模型文件时重置视角与着色模式并读取几何统计
   effect(() => {
     const path = props.filePath;
     stats.set(null);
-    wireframe.set(false);
-    clay.set(false);
-    modelViewportSetWireframe(false);
-    modelViewportSetClay(false);
+    loadError.set("");
+    modelViewportMode.set("pbr");
+    modelViewportSetPreset(DEFAULT_YAW, DEFAULT_PITCH, DEFAULT_DIST);
     if (!path) return;
-    let alive = true;
-    void (async () => {
-      try {
-        const raw = await getModelInfo(path);
-        if (!alive) return;
-        const res = JSON.parse(raw || "{}") as ModelInfoResult;
-        if (res.triangles > 0) {
-          stats.set(res);
-        }
-      } catch {
-        // 解析错误由原生 ModelViewport 内部浮层直接呈现
+    try {
+      const raw = getModelInfo(path);
+      const res = JSON.parse(raw || "{}") as ModelInfoResult;
+      if (res.triangles > 0) {
+        stats.set(res);
       }
-    })();
-    return () => {
-      alive = false;
-    };
+    } catch {
+      // 详细错误由 GPU View onStatus 事件呈现
+    }
   });
 
   const applyPreset = (yaw: number, pitch: number, dist = 0) => {
@@ -72,19 +74,11 @@ export function ModelViewer(props: {
   };
 
   const toggleWireframe = () => {
-    const next = !wireframe();
-    wireframe.set(next);
-    modelViewportSetWireframe(next);
+    modelViewportSetWireframe(!wireframe());
   };
 
   const toggleClay = () => {
-    const next = !clay();
-    clay.set(next);
-    modelViewportSetClay(next);
-    if (next && wireframe()) {
-      wireframe.set(false);
-      modelViewportSetWireframe(false);
-    }
+    modelViewportSetClay(!clay());
   };
 
   const zoomIn = () => {
@@ -104,13 +98,26 @@ export function ModelViewer(props: {
   };
 
   const resetView = () => {
-    wireframe.set(false);
-    clay.set(false);
-    modelViewportSetWireframe(false);
-    modelViewportSetClay(false);
+    modelViewportMode.set("pbr");
     applyPreset(DEFAULT_YAW, DEFAULT_PITCH, DEFAULT_DIST);
     props.onResetZoom?.();
   };
+
+  // 拖拽轨道旋转（左键拖动旋转视角）
+  let dragStartYaw = DEFAULT_YAW;
+  let dragStartPitch = DEFAULT_PITCH;
+  const orbitPan = PanResponder.create({
+    onStartShouldSetPanResponder: () => true,
+    onMoveShouldSetPanResponder: () => true,
+    onPanResponderGrant: () => {
+      dragStartYaw = modelViewportYaw();
+      dragStartPitch = modelViewportPitch();
+    },
+    onPanResponderMove: (_e, g) => {
+      modelViewportYaw.set(dragStartYaw - g.dx * 0.42);
+      modelViewportPitch.set(Math.max(-85, Math.min(85, dragStartPitch + g.dy * 0.36)));
+    },
+  });
 
   // 快捷键支持：R 重置视角、C 切换白模、W 切换线框、+/- 缩放
   effect(() => {
@@ -130,6 +137,17 @@ export function ModelViewer(props: {
     if (n >= 1000000) return `${(n / 1000000).toFixed(1)}M`;
     if (n >= 1000) return `${(n / 1000).toFixed(1)}K`;
     return `${n}`;
+  };
+
+  const handleGpuStatus = (ev: ModelViewportStatusEvent) => {
+    if (ev.ok) {
+      loadError.set("");
+      if (ev.triangles > 0) {
+        stats.set({ triangles: ev.triangles, vertices: ev.vertices, meshes: ev.meshes });
+      }
+    } else if (ev.error) {
+      loadError.set(ev.error);
+    }
   };
 
   return (
@@ -227,7 +245,7 @@ export function ModelViewer(props: {
                   size="icon-xs"
                   variant="ghost"
                   accessibilityLabel={t("model.openSystem")}
-                  onPress={() => void openExternalURL(props.filePath)}
+                  onPress={() => void openLocalPath(props.filePath)}
                 >
                   <Icon name="external-link" size={13} color={token("foreground")} />
                 </Button>
@@ -237,9 +255,71 @@ export function ModelViewer(props: {
         </View>
       </View>
 
-      {/* 主 3D 原生 GPU 硬件渲染舞台（4× MSAA + Studio IBL PBR，零 WebView） */}
-      <View style={{ flex: 1, width: "100%", backgroundColor: "#111318", overflow: "hidden" }}>
-        <ModelViewport src={props.filePath} mode={clay() ? "clay" : wireframe() ? "wireframe" : "pbr"} zoom={1} />
+      {/* 主 3D 原生 GPU View 硬件渲染舞台（nsh-gpu + wgpu 4× MSAA + Studio IBL PBR） */}
+      <View
+        {...orbitPan.panHandlers}
+        onWheel={(e) => {
+          const step = e.deltaMode === "lines" ? e.delta.y * 0.08 : e.delta.y * 0.0028;
+          const next = Math.max(0.5, Math.min(3, +(modelViewportZoomLevel() * Math.exp(-step)).toFixed(2)));
+          modelViewportSetZoom(next);
+          props.onZoomChange?.(next);
+        }}
+        onPinch={(e) => {
+          if (Math.abs(e.delta) > 0.0005) {
+            const next = Math.max(0.5, Math.min(3, +(modelViewportZoomLevel() * (1 + e.delta)).toFixed(2)));
+            modelViewportSetZoom(next);
+            props.onZoomChange?.(next);
+          }
+        }}
+        style={{
+          flex: 1,
+          width: "100%",
+          position: "relative",
+          backgroundColor: "#101217",
+          overflow: "hidden",
+        }}
+      >
+        <ModelViewport
+          src={props.filePath}
+          mode={modelViewportMode()}
+          yaw={modelViewportYaw()}
+          pitch={modelViewportPitch()}
+          zoom={modelViewportZoomLevel()}
+          panX={modelViewportPanX()}
+          panY={modelViewportPanY()}
+          onStatus={handleGpuStatus}
+          style={{ width: "100%", height: "100%" }}
+        />
+
+        {loadError() ? (
+          <View
+            style={{
+              position: "absolute",
+              top: 0,
+              left: 0,
+              right: 0,
+              bottom: 0,
+              alignItems: "center",
+              justifyContent: "center",
+              gap: 10,
+              padding: 24,
+              backgroundColor: "rgba(16, 18, 23, 0.78)",
+            }}
+          >
+            <Icon name="box" size={28} color="#a1a1aa" />
+            <Text style={{ fontFamily: FONT, fontSize: 13.5, fontWeight: "600", color: "#f4f4f5" }}>
+              {props.title}
+            </Text>
+            <Text style={{ fontFamily: MONO, fontSize: 11, color: "#a1a1aa" }}>
+              {loadError()}
+            </Text>
+            {props.filePath ? (
+              <Button size="sm" variant="secondary" onPress={() => void openLocalPath(props.filePath)}>
+                {t("model.openSystem")}
+              </Button>
+            ) : null}
+          </View>
+        ) : null}
       </View>
     </View>
   );

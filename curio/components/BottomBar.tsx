@@ -1,6 +1,6 @@
-// [INPUT]: 依赖 nsgo 的 Text/token/View、components/ui 的 Button/Icon/Slider/Tooltip、../store 与 ../theme
-// [OUTPUT]: 导出 BottomBar（主画布底栏：左侧素材计数、居中缩略图缩放滑杆，未分类视图右下角提供全部 AI 识别按钮）
-// [POS]: curio/components 的主画布底部控制栏，排布与排序在 TopBar，未分类视图在右下角提供一键全部 AI 识别入口。
+// [INPUT]: 依赖 nsh 的 Text/token/View、components/ui 的 Button/Icon/Slider/Tooltip、../store 与 ../theme
+// [OUTPUT]: 导出 BottomBar（主画布底栏：左侧素材计数、居中缩略图缩放滑杆，未分类视图右下角提供全部 AI 识别按钮，待审核视图右下角提供全部采纳按钮）
+// [POS]: curio/components 的主画布底部控制栏，未分类视图右下角提供一键全部 AI 识别，待审核视图右下角提供一键全部采纳。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 import { Text, token, View } from "nsh";
 import { Button } from "../../components/ui/button";
@@ -20,6 +20,10 @@ export function BottomBar(props: { store: CurioStore }) {
 
   const showUncategorizedAI = () =>
     store.activeNav() === "sys:uncategorized" && store.visibleItems().length > 0;
+  const showReviewAcceptAll = () =>
+    store.activeNav() === "sys:to_review" && store.visibleItems().length > 0;
+  const inReviewDeck = () =>
+    store.activeNav() === "sys:to_review" && store.reviewViewMode() === "deck";
 
   const aiButtonLabel = () => {
     if (!store.batchClassifying()) return t("bottom.aiClassifyAll");
@@ -51,7 +55,8 @@ export function BottomBar(props: { store: CurioStore }) {
         </Text>
       </View>
 
-      {/* 中间：缩小 / 可拖动缩放条 / 放大 */}
+      {/* 中间：缩小 / 可拖动缩放条 / 放大（待审核转盘模式下隐藏） */}
+      {inReviewDeck() ? null : (
       <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 0 }}>
         <Tooltip
           content={t("bottom.zoomOut")}
@@ -112,9 +117,10 @@ export function BottomBar(props: { store: CurioStore }) {
           }
         />
       </View>
+      )}
 
-      {/* 右侧：未分类视图提供「全部 AI 识别」按钮，其余视图保持对称占位 */}
-      <View style={{ flex: 1, flexDirection: "row", alignItems: "center", justifyContent: "flex-end" }}>
+      {/* 右侧：未分类视图提供「全部 AI 识别」、待审核视图提供「全部采纳」，其余视图对称占位 */}
+      <View style={{ flex: 1, flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 6 }}>
         {showUncategorizedAI() ? (
           <Tooltip
             content={t("bottom.aiClassifyAllTooltip")}
@@ -133,6 +139,24 @@ export function BottomBar(props: { store: CurioStore }) {
                   />
                   <Text style={{ fontFamily: FONT, fontSize: 12, fontWeight: "500", color: C.text }}>
                     {aiButtonLabel()}
+                  </Text>
+                </View>
+              </Button>
+            }
+          />
+        ) : showReviewAcceptAll() ? (
+          <Tooltip
+            content={t("bottom.acceptAllPendingTooltip")}
+            trigger={
+              <Button
+                size="xs"
+                variant="secondary"
+                onPress={store.acceptAllPendingInLibrary}
+              >
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+                  <Icon name="circle-check" size={13} accent="#10B981" />
+                  <Text style={{ fontFamily: FONT, fontSize: 12, fontWeight: "500", color: C.text }}>
+                    {t("grid.acceptAll")}
                   </Text>
                 </View>
               </Button>

@@ -96,15 +96,65 @@ for (const dir of ["components", "curio"]) {
   }
 }
 
-// 启动入口门禁：App.tsx 挂载 CurioApp 与 DesktopShell，nsh.json 指向 App.tsx。
+// 启动入口门禁：App.tsx 挂载 CurioApp 与 DesktopShell，macOS 标题栏显式配置 controlsOffset，nsh.json 指向 App.tsx。
 {
   const app = readFileSync(fromRoot("App.tsx"), "utf8");
   if (!app.includes("<CurioApp") || !app.includes("<DesktopShell") || !app.includes("mount(")) {
     findings.push("App.tsx entry-points 默认入口必须挂载 CurioApp 与 DesktopShell");
   }
+  if (!app.includes("controlsOffset")) {
+    findings.push("App.tsx titlebar-controls-offset macOS 隐藏标题栏须显式声明 controlsOffset 对齐红绿灯");
+  }
   const nshCfg = JSON.parse(readFileSync(fromRoot("nsh.json"), "utf8"));
   if (nshCfg.entry !== "App.tsx") {
     findings.push(`nsh.json entry-points entry 应为 App.tsx，当前为 ${nshCfg.entry}`);
+  }
+  const nativeLib = readFileSync(fromRoot("ext/curio-native/src/lib.rs"), "utf8");
+  if (!nativeLib.includes('gpu_renderer("curio/model-viewport"')) {
+    findings.push('ext/curio-native/src/lib.rs gpu-3d-renderer 必须注册 nsh-gpu 渲染器 "curio/model-viewport"');
+  }
+  if (!nativeLib.includes("dismiss_orphan_host_windows")) {
+    findings.push("ext/curio-native/src/lib.rs orphan-host-guard 必须保留 dismiss_orphan_host_windows 清理隐式宿主空窗");
+  }
+  if (!nativeLib.includes("set_dock_visible")) {
+    findings.push("ext/curio-native/src/lib.rs dock-visibility 必须保留 set_dock_visible 控制关窗退 Dock");
+  }
+  const cmdUi = readFileSync(fromRoot("components/ui/command.tsx"), "utf8");
+  if (/\.\.\.(commandProps|paletteProps)\s*\}\s*=\s*props/.test(cmdUi)) {
+    findings.push("components/ui/command.tsx command-no-rest-destructure 禁解构 props（会冻结响应式 items 导致搜索永远空白）");
+  }
+  const curioApp = readFileSync(fromRoot("curio/CurioApp.tsx"), "utf8");
+  if (/["'](?:shift\+)?cmd\+/.test(curioApp)) {
+    findings.push("curio/CurioApp.tsx cross-platform-keymap 快捷键须使用 mod+ 而非 cmd+（保证 Windows Ctrl 生效）");
+  }
+}
+
+// UI 响应式与图标完整性门禁：禁在 components/ui 顶层冻读 props.children，且所有硬编码 Icon name 必须已注册。
+{
+  const iconTsx = readFileSync(fromRoot("components/ui/icon.tsx"), "utf8");
+  const kubaiRs = readFileSync(fromRoot("ext/curio-native/src/kubai_data.rs"), "utf8");
+  const kubaiNames = new Set([...kubaiRs.matchAll(/^\s+"([a-z0-9-]+)"\s*=>\s*Some/gm)].map((m) => m[1]));
+  const extraNames = new Set([...iconTsx.matchAll(/^\s+"([a-z0-9-]+)":\s*`<svg/gm)].map((m) => m[1]));
+  const aliases = new Map([...iconTsx.matchAll(/^\s+"?([a-z0-9-]+)"?:\s*"([a-z0-9-]+)"/gm)].map((m) => [m[1], m[2]]));
+  for (const file of walk(fromRoot("components/ui"))) {
+    const rel = relative(root, file);
+    const lines = readFileSync(file, "utf8").split("\n");
+    lines.forEach((line, i) => {
+      if (/^  const\s+child\s*=\s*props\.children\b/.test(line)) {
+        findings.push(`${rel}:${i + 1} ui-no-frozen-children 禁在函数顶层冻读 props.children（会破坏 NSH 响应式文本更新）`);
+      }
+    });
+  }
+  for (const file of [fromRoot("App.tsx"), ...walk(fromRoot("curio"))]) {
+    const rel = relative(root, file);
+    const text = readFileSync(file, "utf8");
+    for (const m of text.matchAll(/<Icon\s+[^>]*name="([a-z0-9-]+)"/g)) {
+      const raw = m[1];
+      const resolved = aliases.get(raw) || raw;
+      if (!kubaiNames.has(resolved) && !extraNames.has(raw) && !extraNames.has(resolved)) {
+        findings.push(`${rel} missing-icon 未知图标名 "${raw}"（未在 kubai_data.rs 或 EXTRA_PATHS/ALIASES 中注册）`);
+      }
+    }
   }
 }
 

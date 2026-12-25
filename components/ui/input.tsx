@@ -3,7 +3,7 @@
 // [POS]: components/ui 的单行输入。极简扁平边框、无阴影、无聚焦高亮边框与光晕，聚焦仅展示 foreground 令牌光标；配合外层延迟失焦协调，避免点击输入框时焦点往返抖动。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 import { Input as BaseInput } from "nsh/base";
-import { Keyboard, token, View } from "nsh";
+import { Keyboard, token, View, type InputRef } from "nsh";
 import { cn } from "./utils";
 
 let _lastInputInteractAt = 0;
@@ -50,6 +50,7 @@ export interface InputProps {
   class?: string;
   testID?: string;
   accessibilityLabel?: string;
+  inputRef?: InputRef | ((ref: InputRef) => void);
   onChange?: (text: string) => void;
   onSubmit?: (text: string) => void;
   onFocus?: () => void;
@@ -74,6 +75,7 @@ export function Input(props: InputProps) {
   return (
     <View class="w-full" onPressDown={markInputPointerDown}>
       <BaseInput
+        ref={props.inputRef}
         value={props.value}
         defaultValue={props.defaultValue}
         placeholder={props.placeholder}

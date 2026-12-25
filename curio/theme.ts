@@ -2,7 +2,7 @@
 // [OUTPUT]: 导出 C（响应式多主题双模式语义令牌）、FONT、MONO、colorSchemeMode、themeId、activeThemePreset、activeThemeJSON、applyColorSchemeMode 与 applyThemeId
 // [POS]: curio/ 的主题令牌与运行时状态层。默认 neutral 主题与根 theme.yaml 完全一致，切换任意主题后 C getter 与 ThemeScope 同步响应。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
-import { colorScheme, setColorScheme, signal, token } from "nsh";
+import { colorScheme, setColorScheme, setTheme, signal, token } from "nsh";
 import { getThemePreset, themeToJSON, type ColorSchemeMode, type ThemeId, type ThemePalette, type ThemePreset } from "./themes";
 
 export const colorSchemeMode = signal<ColorSchemeMode>("system");
@@ -22,7 +22,27 @@ export function applyColorSchemeMode(mode: ColorSchemeMode) {
 }
 
 export function applyThemeId(id: string | undefined) {
-  themeId.set(getThemePreset(id).id);
+  const preset = getThemePreset(id);
+  themeId.set(preset.id);
+  try {
+    if (preset.id === "neutral") {
+      setTheme(null);
+    } else {
+      const parsed = JSON.parse(themeToJSON(preset)) as {
+        light: Record<string, string>;
+        dark: Record<string, string>;
+      };
+      setTheme({
+        cssVars: {
+          theme: { radius: "10px" },
+          light: parsed.light,
+          dark: parsed.dark,
+        },
+      });
+    }
+  } catch {
+    setTheme(null);
+  }
 }
 
 function currentPalette(): ThemePalette {

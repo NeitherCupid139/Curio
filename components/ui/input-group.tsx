@@ -23,7 +23,7 @@ export function InputGroup(props: {
   class?: string;
   children?: JSX.Element;
 }) {
-  const shadow =
+  const shadowOf = () =>
     colorScheme() === "dark"
       ? "0 1px 2px 0 rgba(0,0,0,0.05), 0 -1px 0 0 rgba(255,255,255,0.06) inset"
       : "0 1px 2px 0 rgba(0,0,0,0.05), 0 1px 0 0 rgba(0,0,0,0.04) inset";
@@ -36,7 +36,7 @@ export function InputGroup(props: {
         props.disabled && "opacity-64",
         props.class,
       )}
-      style={{ boxShadow: props.disabled || props.invalid ? "none" : shadow }}
+      style={{ boxShadow: props.disabled || props.invalid ? "none" : shadowOf() }}
       focusWithinStyle={{ boxShadow: "none" }}
     >
       {props.children}
@@ -49,22 +49,20 @@ export function InputGroupAddon(props: {
   class?: string;
   children?: JSX.Element;
 }) {
-  const align = props.align ?? "inline-start";
   return (
-    <View class={cn("flex shrink-0 select-none items-center justify-center gap-2", ADDON_CLASS[align], props.class)}>
+    <View class={cn("flex shrink-0 select-none items-center justify-center gap-2", ADDON_CLASS[props.align ?? "inline-start"], props.class)}>
       {props.children}
     </View>
   );
 }
 
 export function InputGroupText(props: { class?: string; children?: JSX.Element }) {
-  const child = props.children;
   return (
     <View class={cn("flex items-center gap-2", props.class)}>
-      {typeof child === "string" || typeof child === "number" ? (
-        <Text class="text-sm text-muted-foreground">{String(child)}</Text>
+      {typeof props.children === "string" || typeof props.children === "number" ? (
+        <Text class="text-sm text-muted-foreground">{String(props.children)}</Text>
       ) : (
-        child
+        props.children
       )}
     </View>
   );
@@ -75,6 +73,5 @@ export function InputGroupInput(props: InputProps) {
 }
 
 export function InputGroupTextarea(props: TextareaProps) {
-  const { class: groupClass, ...rest } = props;
-  return <Textarea {...rest} unstyled class={cn("min-h-[82px] py-[11px]", groupClass)} />;
+  return <Textarea {...props} unstyled class={cn("min-h-[82px] py-[11px]", props.class)} />;
 }

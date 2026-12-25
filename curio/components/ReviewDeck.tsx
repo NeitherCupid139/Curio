@@ -118,22 +118,26 @@ export function ReviewDeck(props: {
     }
   };
 
-  // 键盘快捷键：←/→ 切换轮播，Enter/E 采纳全部，X/Backspace 忽略建议，R 重新 AI 识别，Z 撤销
+  // 键盘快捷键：←/→ 切换轮播，Enter/E 采纳全部，X/Backspace 忽略建议，R 重新 AI 识别，Z 撤销（详情大舞台打开时暂停响应）
   effect(() => {
+    const guard = (fn: () => void) => () => {
+      if (store.detailOpen()) return;
+      fn();
+    };
     return keymap.bind(
       {
-        ArrowLeft: () => sliderApi?.prev(),
-        a: () => sliderApi?.prev(),
-        h: () => sliderApi?.prev(),
-        ArrowRight: () => sliderApi?.next(),
-        d: () => sliderApi?.next(),
-        l: () => sliderApi?.next(),
-        Enter: acceptAllCurrent,
-        e: acceptAllCurrent,
-        x: dismissAllCurrent,
-        Backspace: dismissAllCurrent,
-        r: reclassifyCurrent,
-        z: undoLast,
+        ArrowLeft: guard(() => sliderApi?.prev()),
+        a: guard(() => sliderApi?.prev()),
+        h: guard(() => sliderApi?.prev()),
+        ArrowRight: guard(() => sliderApi?.next()),
+        d: guard(() => sliderApi?.next()),
+        l: guard(() => sliderApi?.next()),
+        Enter: guard(acceptAllCurrent),
+        e: guard(acceptAllCurrent),
+        x: guard(dismissAllCurrent),
+        Backspace: guard(dismissAllCurrent),
+        r: guard(reclassifyCurrent),
+        z: guard(undoLast),
       },
       { when: "notEditing" },
     );

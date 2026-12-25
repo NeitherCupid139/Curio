@@ -1,39 +1,46 @@
-// [INPUT]: 依赖 nsh 的 signal/effect/Image/Text/View/token/Clipboard、nsh/desktop 的 Application/Tray/Window/displays、assets/tray-icon.svg、./index、./window-state 与 ../i18n
-// [OUTPUT]: 导出 DesktopShell（纯 NSH 菜单栏常驻 Tray + 仅在主窗口关闭或处于后台时才可触发的透明刘海灵动岛 Panel Window）
-// [POS]: curio/native 的桌面驻留壳层，由 App.tsx 挂载在主工作台旁；零 Go/ObjC 胶水代码。
+// [INPUT]: 依赖 nsh 的 effect/Image/platform/signal/Text/token/View、nsh/desktop 的 Application/Menu/Tray/Window/displays、curio-native 的 CurioNative、assets/tray-icon.svg、./window-state 与 ../i18n
+// [OUTPUT]: 导出 DesktopShell（macOS 原生顶部应用菜单栏 + 菜单栏常驻 Tray + 紧贴屏幕顶部零缝隙的 macOS 刘海灵动岛，支持拖放/粘贴/截图/选图直通 CurioStore 入库）
+// [POS]: curio/native 的桌面驻留壳层，由 App.tsx 挂载在主工作台旁；全部入库动作统一复用 CurioStore，确保入库/去重/落盘/自动 AI 分类一次闭环。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
-import { Clipboard, effect, Image, signal, Text, token, View } from "nsh";
-import { Application, displays, Tray, Window } from "nsh/desktop";
+import { effect, Image, platform, signal, Text, token, View } from "nsh";
+import { Application, displays, Menu, Tray, Window } from "nsh/desktop";
 import { CurioNative } from "curio-native";
 import trayIcon from "../../assets/tray-icon.svg";
 import { Icon } from "../../components/ui/icon";
-import { t } from "../i18n";
-import type { ReferenceItem } from "../types";
+import { locale, t } from "../i18n";
 import {
-  captureRegion,
-  importFromPaths,
-  libraryVersion,
-  loadLibrary,
-  pickAndImportFiles,
-} from "./index";
-import { focusMainWindow, isMainWindowInBackground } from "./window-state";
+  focusMainWindow,
+  isMainWindowInBackground,
+  recentThumbUris,
+  requestCheckUpdates,
+  requestOpenImport,
+  requestOpenSettings,
+  requestQuickJump,
+  requestToggleSidebar,
+  runStoreCaptureRegion,
+  runStoreClipboardImport,
+  runStoreDropImport,
+  runStorePickFiles,
+} from "./window-state";
 
 const FAN_ROTATIONS = ["-12deg", "0deg", "12deg"] as const;
 const FAN_OFFSETS = [-14, 0, 14] as const;
 const FAN_TOP = [3, 0, 4] as const;
 
-const ISLAND_W = 396;
-const SENSOR_W = 220;
+const ISLAND_W = 412;
+const SENSOR_W = 240;
 
 function notchMetrics() {
   const list = displays();
   const primary = list.find((d) => d.primary) ?? list[0];
   const cutout = primary?.cutouts?.[0];
-  const inset = cutout?.size.height ?? 0;
-  const topPad = inset > 0 ? Math.max(inset - 4, 6) : 6;
-  const sensorH = inset > 0 ? Math.max(inset, 34) : 28;
-  const cardH = 98;
-  const islandH = topPad + cardH;
+  const notchH = cutout?.size.height ?? 0;
+  // Content sits cleanly below the physical camera notch (or 10px top inset on non-notch screens),
+  // while the black island body itself attaches flush to y = 0 with zero gap at the top edge.
+  const contentTopPad = notchH > 0 ? notchH + 6 : 10;
+  const sensorH = notchH > 0 ? Math.max(notchH, 34) : 28;
+  const contentH = 92;
+  const islandH = contentTopPad + contentH;
   const cx = cutout
     ? cutout.origin.x + cutout.size.width / 2
     : primary
@@ -43,20 +50,20 @@ function notchMetrics() {
   return {
     x: Math.round(cx - ISLAND_W / 2),
     y: Math.round(topY),
-    topPad,
+    contentTopPad,
     sensorH,
-    cardH,
     islandH,
   };
 }
 
 export function DesktopShell() {
+  const isMac = platform.os === "macos";
   const expanded = signal(false);
+  const dragOver = signal(false);
   const statusText = signal("");
-  const recentThumbs = signal<string[]>([]);
   let flashTimer: ReturnType<typeof setTimeout> | null = null;
   let collapseTimer: ReturnType<typeof setTimeout> | null = null;
-  let lastVersion = -1;
+  let modalBusy = false;
 
   const cancelCollapse = () => {
     if (collapseTimer) {
@@ -65,104 +72,114 @@ export function DesktopShell() {
     }
   };
 
-  const scheduleCollapse = () => {
+  const hideIslandNow = () => {
     cancelCollapse();
-    collapseTimer = setTimeout(() => expanded.set(false), 240);
+    dragOver.set(false);
+    expanded.set(false);
+    Window.get("curio-notch")?.hide();
   };
 
-  const refreshRecentThumbs = async () => {
-    try {
-      const raw = await loadLibrary();
-      const parsed = JSON.parse(raw) as { exists: boolean; state?: { items?: ReferenceItem[] } };
-      if (!parsed.exists || !Array.isArray(parsed.state?.items)) {
-        recentThumbs.set([]);
-        return;
-      }
-      const uris = parsed.state.items
-        .filter((it) => it.thumbUri || it.previewUri)
-        .slice(0, 3)
-        .map((it) => it.thumbUri || it.previewUri);
-      recentThumbs.set(uris);
-    } catch {
-      recentThumbs.set([]);
-    }
+  const scheduleCollapse = (delayMs = 260) => {
+    cancelCollapse();
+    collapseTimer = setTimeout(() => {
+      if (dragOver()) return;
+      expanded.set(false);
+      // Keep window ordered out after the close transition settles.
+      setTimeout(() => {
+        if (!expanded() && !dragOver()) {
+          Window.get("curio-notch")?.hide();
+        }
+      }, 240);
+    }, delayMs);
   };
 
   const flash = (msg: string) => {
     statusText.set(msg);
     if (flashTimer) clearTimeout(flashTimer);
+    if (!msg) return;
     flashTimer = setTimeout(() => {
       statusText.set("");
-      expanded.set(false);
-    }, 1100);
+      if (!dragOver()) scheduleCollapse(320);
+    }, 1300);
   };
 
   const focusMain = () => {
+    hideIslandNow();
     focusMainWindow();
   };
 
   const handleCapture = async () => {
+    if (modalBusy) return;
+    modalBusy = true;
     try {
-      const raw = await captureRegion();
-      const arr = JSON.parse(raw || "[]") as unknown[];
-      if (arr.length > 0) void refreshRecentThumbs();
-      flash(arr.length > 0 ? t("toast.imported", { count: arr.length }) : "");
-    } catch {
-      flash("");
+      // Hide screenSaver-level notch island first so macOS interactive screencapture UI is unobstructed.
+      hideIslandNow();
+      await new Promise((r) => setTimeout(r, 140));
+      const count = await runStoreCaptureRegion();
+      if (count > 0 && isMac && isMainWindowInBackground()) {
+        expanded.set(true);
+        Window.get("curio-notch")?.show();
+        flash(t("toast.imported", { count }));
+      }
+    } finally {
+      modalBusy = false;
     }
   };
 
   const handlePickFiles = async () => {
+    if (modalBusy) return;
+    modalBusy = true;
     try {
-      const raw = await pickAndImportFiles(true);
-      const arr = JSON.parse(raw || "[]") as unknown[];
-      if (arr.length > 0) void refreshRecentThumbs();
-      flash(arr.length > 0 ? t("toast.imported", { count: arr.length }) : "");
-    } catch {
-      flash("");
+      hideIslandNow();
+      await new Promise((r) => setTimeout(r, 80));
+      const count = await runStorePickFiles();
+      if (count > 0 && isMac && isMainWindowInBackground()) {
+        expanded.set(true);
+        Window.get("curio-notch")?.show();
+        flash(t("toast.imported", { count }));
+      }
+    } finally {
+      modalBusy = false;
     }
   };
 
   const handlePaste = async () => {
+    if (modalBusy) return;
+    modalBusy = true;
     try {
-      const img = await Clipboard.readImage();
-      if (img?.url) {
-        const raw = await importFromPaths(JSON.stringify([img.url]), true);
-        const arr = JSON.parse(raw || "[]") as unknown[];
-        if (arr.length > 0) {
-          void refreshRecentThumbs();
-          flash(t("toast.imported", { count: arr.length }));
-          return;
-        }
-      }
-      flash("");
-    } catch {
-      flash("");
+      cancelCollapse();
+      const count = await runStoreClipboardImport();
+      flash(count > 0 ? t("toast.imported", { count }) : t("toast.clipboardNoContent"));
+    } finally {
+      modalBusy = false;
     }
+  };
+
+  const handleDropUris = async (uris: string[]) => {
+    dragOver.set(false);
+    cancelCollapse();
+    if (!uris || uris.length === 0) return;
+    const count = await runStoreDropImport(uris);
+    flash(count > 0 ? t("toast.imported", { count }) : t("toast.noSupportedImage"));
   };
 
   // 主窗口回到前台时立即隐藏灵动岛，仅在主窗口关闭/最小化/切到后台时允许触发
   effect(() => {
+    if (!isMac) return;
     if (!isMainWindowInBackground()) {
-      cancelCollapse();
-      Window.get("curio-notch")?.hide();
-      queueMicrotask(() => {
-        if (!isMainWindowInBackground() && expanded()) expanded.set(false);
-      });
+      hideIslandNow();
     }
   });
 
-  // 经 CoreGraphics 全局光标坐标精准判定刘海悬停区（仅主窗口关闭或在后台时响应）
+  // 经 CoreGraphics 全局光标坐标精准判定刘海悬停区（仅 macOS 且主窗口关闭或在后台时响应）
   effect(() => {
+    if (!isMac) return;
     let overSince = 0;
     const poll = setInterval(() => {
+      if (modalBusy) return;
       if (!isMainWindowInBackground()) {
         overSince = 0;
-        if (expanded()) {
-          cancelCollapse();
-          expanded.set(false);
-          Window.get("curio-notch")?.hide();
-        }
+        if (expanded()) hideIslandNow();
         return;
       }
 
@@ -177,8 +194,8 @@ export function DesktopShell() {
       const gm = notchMetrics();
       const cx = gm.x + ISLAND_W / 2;
       const isOpen = expanded();
-      const halfW = isOpen ? ISLAND_W / 2 + 12 : SENSOR_W / 2;
-      const maxY = gm.y + (isOpen ? gm.islandH + 14 : gm.sensorH + 6);
+      const halfW = isOpen ? ISLAND_W / 2 + 16 : SENSOR_W / 2;
+      const maxY = gm.y + (isOpen ? gm.islandH + 16 : gm.sensorH + 8);
       const inZone = py >= gm.y - 2 && py <= maxY && Math.abs(px - cx) <= halfW;
 
       if (inZone) {
@@ -186,34 +203,19 @@ export function DesktopShell() {
         if (!isOpen) {
           const now = Date.now();
           if (overSince === 0) overSince = now;
-          if (now - overSince >= 60) {
+          if (now - overSince >= 50) {
             expanded.set(true);
-            const win = Window.get("curio-notch");
-            if (win) win.show();
+            Window.get("curio-notch")?.show();
           }
         }
       } else {
         overSince = 0;
-        if (isOpen && !collapseTimer) {
+        if (isOpen && !dragOver() && !collapseTimer) {
           scheduleCollapse();
         }
       }
     }, 50);
     return () => clearInterval(poll);
-  });
-
-  // 初始化与按 libraryVersion() 轻度刷新最近 3 项缩略图扇形预览
-  effect(() => {
-    void refreshRecentThumbs();
-    lastVersion = libraryVersion();
-    const timer = setInterval(() => {
-      const v = libraryVersion();
-      if (v !== lastVersion) {
-        lastVersion = v;
-        void refreshRecentThumbs();
-      }
-    }, 2000);
-    return () => clearInterval(timer);
   });
 
   // 常驻模式：关闭主窗口时保持菜单栏与灵动岛在线；Dock reopen 重新唤起主窗
@@ -227,26 +229,126 @@ export function DesktopShell() {
     };
   });
 
-  // 1:1 复刻原版 Curio 菜单栏模板图标与右键菜单
+  // 原生 macOS 顶部应用菜单栏（含「关于 Curio」「检查更新…」「设置… ⌘,」与标准文件/编辑/视图/窗口菜单）
   effect(() => {
+    const isZh = locale().startsWith("zh");
+    Menu.setApplicationMenu([
+      {
+        label: "Curio",
+        submenu: [
+          { role: "about" },
+          {
+            label: isZh ? "检查更新…" : "Check for Updates…",
+            onSelect: () => requestCheckUpdates(),
+          },
+          { type: "separator" },
+          {
+            label: isZh ? "设置…" : "Settings…",
+            shortcut: "mod+,",
+            onSelect: () => requestOpenSettings("library"),
+          },
+          { type: "separator" },
+          { role: "hide" },
+          { role: "hideOthers" },
+          { role: "showAll" },
+          { type: "separator" },
+          { role: "quit" },
+        ],
+      },
+      {
+        label: isZh ? "文件" : "File",
+        submenu: [
+          {
+            label: isZh ? "导入素材…" : "Import Assets…",
+            shortcut: "mod+o",
+            onSelect: () => requestOpenImport(),
+          },
+          {
+            label: isZh ? "区域截图入库" : "Capture Region",
+            onSelect: () => void handleCapture(),
+          },
+          {
+            label: isZh ? "粘贴剪贴板入库" : "Paste from Clipboard",
+            onSelect: () => void handlePaste(),
+          },
+          { type: "separator" },
+          { role: "close" },
+        ],
+      },
+      {
+        label: isZh ? "编辑" : "Edit",
+        submenu: [
+          { role: "undo" },
+          { role: "redo" },
+          { type: "separator" },
+          { role: "cut" },
+          { role: "copy" },
+          { role: "paste" },
+          { role: "selectAll" },
+        ],
+      },
+      {
+        label: isZh ? "视图" : "View",
+        submenu: [
+          {
+            label: isZh ? "快速跳转与搜索…" : "Quick Jump & Search…",
+            shortcut: "mod+j",
+            onSelect: () => requestQuickJump(),
+          },
+          {
+            label: isZh ? "切换侧边栏" : "Toggle Sidebar",
+            onSelect: () => requestToggleSidebar(),
+          },
+          { type: "separator" },
+          { role: "toggleFullScreen" },
+        ],
+      },
+      {
+        label: isZh ? "窗口" : "Window",
+        submenu: [
+          { role: "minimize" },
+          { role: "zoom" },
+          { type: "separator" },
+          {
+            label: isZh ? "打开 Curio 主窗口" : "Show Curio Window",
+            onSelect: () => focusMain(),
+          },
+        ],
+      },
+    ]);
+    return () => {
+      Menu.setApplicationMenu(null);
+    };
+  });
+
+  // 1:1 复刻原版 Curio 菜单栏模板图标与右键菜单（含设置与检查更新入口）
+  effect(() => {
+    const isZh = locale().startsWith("zh");
     Tray.set({
       icon: trayIcon,
       tooltip: "Curio — 视觉参考素材库",
       onClick: () => focusMain(),
       menu: [
-        { label: "打开 Curio 主窗口", onSelect: () => focusMain() },
+        { label: isZh ? "打开 Curio 主窗口" : "Open Curio", onSelect: () => focusMain() },
         { type: "separator" },
-        { label: "粘贴剪贴板入库", onSelect: () => void handlePaste() },
-        { label: "区域截图入库", onSelect: () => void handleCapture() },
-        { label: "导入文件…", onSelect: () => void handlePickFiles() },
+        { label: isZh ? "粘贴剪贴板入库" : "Paste from Clipboard", onSelect: () => void handlePaste() },
+        { label: isZh ? "区域截图入库" : "Capture Region", onSelect: () => void handleCapture() },
+        { label: isZh ? "导入文件…" : "Import Files…", onSelect: () => void handlePickFiles() },
         { type: "separator" },
-        { label: "退出 Curio", role: "quit" },
+        { label: isZh ? "检查更新…" : "Check for Updates…", onSelect: () => requestCheckUpdates() },
+        { label: isZh ? "设置…" : "Settings…", onSelect: () => requestOpenSettings("library") },
+        { type: "separator" },
+        { label: isZh ? "退出 Curio" : "Quit Curio", role: "quit" },
       ],
     });
     return () => {
       Tray.set(null);
     };
   });
+
+  if (!isMac) {
+    return null;
+  }
 
   const m = notchMetrics();
 
@@ -266,12 +368,23 @@ export function DesktopShell() {
       maximizable={false}
       focusable={false}
       activate={false}
-      pointerEvents={expanded() ? "auto" : "none"}
+      pointerEvents={expanded() || dragOver() ? "auto" : "none"}
       workspaces="all"
       defaultPosition={{ x: m.x, y: m.y }}
       defaultSize={{ width: ISLAND_W, height: m.islandH }}
     >
       <View
+        onFileDragEnter={() => {
+          dragOver.set(true);
+          cancelCollapse();
+          expanded.set(true);
+        }}
+        onFileDragLeave={() => {
+          dragOver.set(false);
+        }}
+        onFileDrop={(e) => {
+          void handleDropUris(e.uris);
+        }}
         style={{
           width: "100%",
           height: "100%",
@@ -280,62 +393,59 @@ export function DesktopShell() {
           justifyContent: "flex-start",
         }}
       >
-        {/* 展开态才启用热区，避免收起态拦截菜单栏 */}
-        {expanded() ? (
-          <View
-            style={{
-              position: "absolute",
-              top: 0,
-              left: 0,
-              width: 1,
-              height: 1,
-              backgroundColor: "transparent",
-            }}
-          />
-        ) : null}
-
-        {/* 展开态胶囊：收起时完全透明不可见，展开时仅用合成属性平滑落入 */}
+        {/* 从屏幕最顶沿 (top: 0) 无缝垂落的纯黑刘海胶囊：顶部无空白、顶角直角融于刘海、底部圆角 */}
         <View
           style={{
             position: "absolute",
-            top: m.topPad,
+            top: 0,
             left: 8,
             width: ISLAND_W - 16,
-            height: m.cardH - 4,
-            backgroundColor: "#0a0a0c",
-            borderWidth: 1,
-            borderColor: "rgba(255,255,255,0.1)",
-            borderRadius: 20,
+            height: m.islandH,
+            backgroundColor: "#000000",
+            borderLeftWidth: 1,
+            borderRightWidth: 1,
+            borderBottomWidth: 1,
+            borderColor: dragOver() ? "#3b82f6" : "rgba(255,255,255,0.12)",
+            borderTopLeftRadius: 0,
+            borderTopRightRadius: 0,
+            borderBottomLeftRadius: 22,
+            borderBottomRightRadius: 22,
+            paddingTop: m.contentTopPad,
+            paddingBottom: 12,
             paddingHorizontal: 14,
-            paddingVertical: 10,
             flexDirection: "row",
             alignItems: "center",
             gap: 12,
-            opacity: expanded() ? 1 : 0,
-            transform: expanded()
+            opacity: expanded() || dragOver() ? 1 : 0,
+            transform: expanded() || dragOver()
               ? [{ translateY: 0 }, { scale: 1 }]
-              : [{ translateY: -10 }, { scale: 0.94 }],
+              : [{ translateY: -12 }, { scale: 0.96 }],
             transitionProperty: "transform, opacity",
-            transitionDuration: "220ms",
+            transitionDuration: "200ms",
             transitionTimingFunction: "cubic-bezier(0.22, 1, 0.36, 1)",
             overflow: "hidden",
           }}
         >
-          {/* 左侧：最近 3 项真实缩略图扇形堆叠预览 */}
+          {/* 左侧：最近 3 项真实缩略图扇形堆叠预览（拖入文件时高亮为落区提示） */}
           <View
-            onPress={() => {
-              expanded.set(false);
-              focusMain();
-            }}
+            role="button"
+            accessibilityLabel="打开 Curio 主窗口"
+            onPress={() => focusMain()}
             style={{
               width: 78,
               height: 68,
+              borderRadius: 12,
+              backgroundColor: dragOver() ? "rgba(59,130,246,0.22)" : "transparent",
+              borderWidth: dragOver() ? 1 : 0,
+              borderColor: "#3b82f6",
               alignItems: "center",
               justifyContent: "center",
             }}
           >
-            {recentThumbs().length > 0 ? (
-              recentThumbs().map((uri, idx) => (
+            {dragOver() ? (
+              <Icon name="upload" size={22} color="#60a5fa" />
+            ) : recentThumbUris().length > 0 ? (
+              recentThumbUris().map((uri, idx) => (
                 <View
                   style={{
                     position: "absolute",
@@ -377,22 +487,29 @@ export function DesktopShell() {
             )}
           </View>
 
-          {/* 右侧：状态与快捷操作瓦片 */}
+          {/* 右侧：状态与快捷操作瓦片（拖放 / 截图 / 选图 / 粘贴 / 回主窗） */}
           <View style={{ flex: 1, gap: 8 }}>
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-              <Text style={{ fontSize: 11.5, fontWeight: "600", color: "#fafafa" }}>Curio Island</Text>
-              <Text style={{ fontSize: 10, color: statusText() ? "#10b981" : "#a1a1aa" }}>
-                {statusText() || "快捷入库"}
+              <Text style={{ fontSize: 11.5, fontWeight: "600", color: "#fafafa" }}>Curio</Text>
+              <Text
+                style={{
+                  fontSize: 10.5,
+                  color: dragOver() ? "#60a5fa" : statusText() ? "#10b981" : "#a1a1aa",
+                }}
+              >
+                {dragOver() ? t("notch.dropNow") : statusText() || t("notch.idle")}
               </Text>
             </View>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
               <View
+                role="button"
+                accessibilityLabel={t("notch.captureAria")}
                 onPress={() => void handleCapture()}
                 style={{
                   flex: 1,
                   height: 36,
                   borderRadius: 10,
-                  backgroundColor: "rgba(255,255,255,0.1)",
+                  backgroundColor: "rgba(255,255,255,0.11)",
                   flexDirection: "row",
                   alignItems: "center",
                   justifyContent: "center",
@@ -400,15 +517,17 @@ export function DesktopShell() {
                 }}
               >
                 <Icon name="camera" size={13} color="#f59e0b" />
-                <Text style={{ fontSize: 10.5, color: "#fafafa" }}>截图</Text>
+                <Text style={{ fontSize: 10.5, color: "#fafafa" }}>{t("notch.capture")}</Text>
               </View>
               <View
+                role="button"
+                accessibilityLabel={t("notch.pickAria")}
                 onPress={() => void handlePickFiles()}
                 style={{
                   flex: 1,
                   height: 36,
                   borderRadius: 10,
-                  backgroundColor: "rgba(255,255,255,0.1)",
+                  backgroundColor: "rgba(255,255,255,0.11)",
                   flexDirection: "row",
                   alignItems: "center",
                   justifyContent: "center",
@@ -416,15 +535,17 @@ export function DesktopShell() {
                 }}
               >
                 <Icon name="folder-plus" size={13} color="#5393ff" />
-                <Text style={{ fontSize: 10.5, color: "#fafafa" }}>选图</Text>
+                <Text style={{ fontSize: 10.5, color: "#fafafa" }}>{t("notch.pick")}</Text>
               </View>
               <View
+                role="button"
+                accessibilityLabel={t("notch.pasteAria")}
                 onPress={() => void handlePaste()}
                 style={{
                   flex: 1,
                   height: 36,
                   borderRadius: 10,
-                  backgroundColor: "rgba(255,255,255,0.1)",
+                  backgroundColor: "rgba(255,255,255,0.11)",
                   flexDirection: "row",
                   alignItems: "center",
                   justifyContent: "center",
@@ -432,13 +553,12 @@ export function DesktopShell() {
                 }}
               >
                 <Icon name="clipboard-paste" size={13} color="#10b981" />
-                <Text style={{ fontSize: 10.5, color: "#fafafa" }}>粘贴</Text>
+                <Text style={{ fontSize: 10.5, color: "#fafafa" }}>{t("notch.paste")}</Text>
               </View>
               <View
-                onPress={() => {
-                  expanded.set(false);
-                  focusMain();
-                }}
+                role="button"
+                accessibilityLabel={t("notch.openMainAria")}
+                onPress={() => focusMain()}
                 style={{
                   width: 34,
                   height: 36,

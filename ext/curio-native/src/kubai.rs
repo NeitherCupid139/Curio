@@ -81,7 +81,7 @@ impl Rgb {
 
     fn from_hex_any(s: &str) -> Self {
         let h = s.trim().trim_start_matches('#');
-        if h.len() >= 6 {
+        if h.is_ascii() && h.len() >= 6 {
             let mut c = Self::from_hex6(&h[..6]);
             if h.len() >= 8 {
                 if let Ok(a) = u8::from_str_radix(&h[6..8], 16) {

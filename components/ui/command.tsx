@@ -26,6 +26,7 @@ export interface CommandEntryItem {
 
 export interface CommandProps {
   items: CommandEntryItem[];
+  query?: string;
   placeholder?: string;
   loading?: boolean;
   autoFocus?: boolean;
@@ -41,6 +42,7 @@ export function Command(props: CommandProps) {
     <View class={cn("flex flex-col", props.class)}>
       <BaseCommand
         items={props.items}
+        query={props.query}
         placeholder={props.placeholder ?? "输入命令或搜索…"}
         loading={props.loading}
         autoFocus={props.autoFocus}
@@ -130,28 +132,51 @@ export interface CommandPaletteProps extends CommandProps {
 }
 
 export function CommandPalette(props: CommandPaletteProps) {
-  const { onOpenChange, shortcut, ...commandProps } = props;
+  const internalQuery = signal("");
   const scaleStyle = popupScale(() => props.open);
-  if (shortcut ?? true) {
+
+  // 关闭面板时清空残留查询词，保证下次打开立即可见全部候选项
+  effect(() => {
+    if (!props.open && internalQuery() !== "") {
+      internalQuery.set("");
+      props.onQueryChange?.("");
+    }
+  });
+
+  if (props.shortcut ?? true) {
     effect(() => {
-      const off = keymap.bind("mod+k", () => onOpenChange(!props.open));
+      const off = keymap.bind("mod+k", () => props.onOpenChange(!props.open));
       return off;
     });
   }
+
   return (
     <BaseDialog
-      {...{ get open() { return props.open; } }}
+      open={props.open}
       style={scaleStyle}
-      onOpenChange={(e) => onOpenChange(e.open)}
+      onOpenChange={(e) => props.onOpenChange(e.open)}
       animation="fade"
       class="relative m-auto flex max-h-[420px] min-h-0 w-full min-w-0 max-w-xl flex-col overflow-hidden rounded-2xl border border-border bg-popover text-popover-foreground shadow-[0_10px_15px_-3px_rgba(0,0,0,0.05),0_4px_6px_-4px_rgba(0,0,0,0.05),0_1px_0_0_rgba(0,0,0,0.04)_inset] outline-none dark:shadow-[0_10px_15px_-3px_rgba(0,0,0,0.05),0_4px_6px_-4px_rgba(0,0,0,0.05),0_1px_0_0_rgba(255,255,255,0.06)_inset]"
       backdropClass="bg-black/32"
       accessibilityLabel="命令面板"
     >
       <Command
-        {...commandProps}
-        autoFocus={commandProps.autoFocus ?? true}
-        onSelect={(id) => { props.onSelect?.(id); onOpenChange(false); }}
+        items={props.items}
+        query={props.query ?? internalQuery()}
+        placeholder={props.placeholder}
+        loading={props.loading}
+        autoFocus={props.autoFocus ?? true}
+        class={props.class}
+        testID={props.testID}
+        footer={props.footer}
+        onQueryChange={(q) => {
+          internalQuery.set(q);
+          props.onQueryChange?.(q);
+        }}
+        onSelect={(id) => {
+          props.onSelect?.(id);
+          props.onOpenChange(false);
+        }}
       />
     </BaseDialog>
   );
@@ -162,11 +187,24 @@ export function CommandDialog(props: CommandProps & {
   shortcut?: boolean;
 }) {
   const open = signal(false);
-  const { triggerPlaceholder, ...paletteProps } = props;
   return (
     <View>
-      <CommandDialogTrigger placeholder={triggerPlaceholder} onPress={() => open.set(true)} />
-      <CommandPalette {...paletteProps} open={open()} onOpenChange={(o) => open.set(o)} />
+      <CommandDialogTrigger placeholder={props.triggerPlaceholder} onPress={() => open.set(true)} />
+      <CommandPalette
+        items={props.items}
+        query={props.query}
+        placeholder={props.placeholder}
+        loading={props.loading}
+        autoFocus={props.autoFocus}
+        class={props.class}
+        testID={props.testID}
+        footer={props.footer}
+        shortcut={props.shortcut}
+        onQueryChange={props.onQueryChange}
+        onSelect={props.onSelect}
+        open={open()}
+        onOpenChange={(o) => open.set(o)}
+      />
     </View>
   );
 }

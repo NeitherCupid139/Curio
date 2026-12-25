@@ -21,7 +21,6 @@ export function Group(props: {
 }
 
 export function GroupText(props: { class?: string; children?: JSX.Element }) {
-  const child = props.children;
   return (
     <View
       class={cn(
@@ -36,10 +35,10 @@ export function GroupText(props: { class?: string; children?: JSX.Element }) {
             : "0 1px 2px 0 rgba(0,0,0,0.05), 0 1px 0 0 rgba(0,0,0,0.06) inset",
       }}
     >
-      {typeof child === "string" || typeof child === "number" ? (
-        <Text class="text-muted-foreground text-sm">{String(child)}</Text>
+      {typeof props.children === "string" || typeof props.children === "number" ? (
+        <Text class="text-muted-foreground text-sm">{String(props.children)}</Text>
       ) : (
-        child
+        props.children
       )}
     </View>
   );

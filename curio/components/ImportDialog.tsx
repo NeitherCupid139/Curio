@@ -15,7 +15,7 @@ export function ImportDialog(props: { store: CurioStore }) {
   const { store } = props;
   const urlInput = signal("");
 
-  const runAndClose = (fn: () => Promise<void>) => {
+  const runAndClose = (fn: () => Promise<unknown>) => {
     store.importDialogOpen.set(false);
     void fn();
   };

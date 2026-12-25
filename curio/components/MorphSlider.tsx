@@ -547,14 +547,14 @@ export function MorphSlider(props: MorphSliderProps) {
                     width: active() ? 22 : 7,
                     height: 7,
                     borderRadius: 999,
-                    backgroundColor: active() ? "rgba(255,255,255,0.92)" : "rgba(255,255,255,0.34)",
+                    backgroundColor: active() ? C.text : C.border,
                   }}
                 />
               );
             }}
           </Each>
           {props.items.length > 14 ? (
-            <Text style={{ fontFamily: "ui-monospace, Menlo, monospace", fontSize: 10.5, color: "rgba(255,255,255,0.68)", marginLeft: 4 }}>
+            <Text style={{ fontFamily: "ui-monospace, Menlo, monospace", fontSize: 10.5, color: C.text2, marginLeft: 4 }}>
               {`${wrapIdx(index(), props.items.length) + 1}/${props.items.length}`}
             </Text>
           ) : null}

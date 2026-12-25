@@ -46,6 +46,7 @@ const EXTRA_PATHS: Record<string, string> = {
   <path d="M20 6 9 17l-5-5" />
 </svg>
 `,
+  "box": `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z" /><path d="m3.3 7 8.7 5 8.7-5" /><path d="M12 22V12" /></svg>`,
   "check-bold": `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M5.252 12.7 10.2 18.63 18.748 5.37" /></svg>`,
   "check-check": `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 7 17l-5-5" /><path d="m22 10-7.5 7.5L13 16" /></svg>`,
   "minus": `<svg
@@ -409,26 +410,15 @@ export function Icon(props: {
   accent?: string;
   hovered?: boolean;
 }) {
-  const size = props.size ?? 16;
-  if (EXTRA_PATHS[props.name]) {
-    return (
-      <Image
-        src={iconUri(props.name, props.color ?? token("foreground"))}
-        accessibilityLabel=""
-        class={props.class}
-        style={{ width: size, height: size, ...(props.style ?? {}) }}
-      />
-    );
-  }
-  const kn = kubaiNameOf(props.name);
-  if (!kn) {
-    return <Image src="" accessibilityLabel="" class={props.class} style={{ width: size, height: size, ...(props.style ?? {}) }} />;
-  }
-  const box = (size * 36) / 31;
-  const mirrorX = props.name === "panel-right";
-  const mirrorStyle = mirrorX ? { transform: [{ scaleX: -1 }] } : undefined;
-  const accentHex =
-    props.accent ?? (props.color && !isNeutralColor(props.color) ? props.color : nameAccent(kn));
+  const sizeOf = () => props.size ?? 16;
+  const knOf = () => kubaiNameOf(props.name);
+  const boxOf = () => (sizeOf() * 36) / 31;
+  const accentHexOf = () => {
+    const kn = knOf();
+    if (props.accent) return props.accent;
+    if (props.color && !isNeutralColor(props.color)) return props.color;
+    return kn ? nameAccent(kn) : token("foreground");
+  };
   const selfHovered = signal(false);
   const progress = signal(0);
   let animTimer: ReturnType<typeof setTimeout> | null = null;
@@ -476,40 +466,59 @@ export function Icon(props: {
   }
 
   return (
-    <View
-      onMouseEnter={() => {
-        if (!("hovered" in props)) {
-          selfHovered.set(true);
-          animateTo(true);
-        }
-      }}
-      onMouseLeave={() => {
-        if (!("hovered" in props)) {
-          selfHovered.set(false);
-          animateTo(false);
-        }
-      }}
-      class={cn("items-center justify-center", props.class)}
-      style={{ width: size, height: size, overflow: "visible", ...(mirrorStyle ?? {}), ...(props.style ?? {}) }}
-    >
-      <View
-        style={{
-          position: "absolute",
-          left: -((box - size) / 2),
-          top: -((box - size) / 2),
-          width: box,
-          height: box,
-        }}
-      >
-        <KubaiIcon
-          name={kn}
-          size={box}
-          color={accentHex}
-          progress={progress()}
-          hovered={Boolean(props.hovered || selfHovered())}
+    <>
+      {EXTRA_PATHS[props.name] ? (
+        <Image
+          src={iconUri(props.name, props.color ?? token("foreground"))}
+          accessibilityLabel=""
+          class={props.class}
+          style={{ width: sizeOf(), height: sizeOf(), ...(props.style ?? {}) }}
         />
-      </View>
-    </View>
+      ) : !knOf() ? (
+        <Image src="" accessibilityLabel="" class={props.class} style={{ width: sizeOf(), height: sizeOf(), ...(props.style ?? {}) }} />
+      ) : (
+        <View
+          onMouseEnter={() => {
+            if (!("hovered" in props)) {
+              selfHovered.set(true);
+              animateTo(true);
+            }
+          }}
+          onMouseLeave={() => {
+            if (!("hovered" in props)) {
+              selfHovered.set(false);
+              animateTo(false);
+            }
+          }}
+          class={cn("items-center justify-center", props.class)}
+          style={{
+            width: sizeOf(),
+            height: sizeOf(),
+            overflow: "visible",
+            ...(props.name === "panel-right" ? { transform: [{ scaleX: -1 }] } : {}),
+            ...(props.style ?? {}),
+          }}
+        >
+          <View
+            style={{
+              position: "absolute",
+              left: -((boxOf() - sizeOf()) / 2),
+              top: -((boxOf() - sizeOf()) / 2),
+              width: boxOf(),
+              height: boxOf(),
+            }}
+          >
+            <KubaiIcon
+              name={knOf()!}
+              size={boxOf()}
+              color={accentHexOf()}
+              progress={progress()}
+              hovered={Boolean(props.hovered || selfHovered())}
+            />
+          </View>
+        </View>
+      )}
+    </>
   );
 }
 

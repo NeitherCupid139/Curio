@@ -181,19 +181,17 @@ export function DrawerFooter(props: BoxProps & { variant?: "default" | "bare" })
 }
 
 export function DrawerTitle(props: BoxProps) {
-  const child = props.children;
   return (
     <Text class={cn("text-xl font-bold leading-none text-popover-foreground", props.class)}>
-      {typeof child === "string" || typeof child === "number" ? String(child) : child}
+      {typeof props.children === "string" || typeof props.children === "number" ? String(props.children) : props.children}
     </Text>
   );
 }
 
 export function DrawerDescription(props: BoxProps) {
-  const child = props.children;
   return (
     <Text class={cn("text-sm text-muted-foreground", props.class)}>
-      {typeof child === "string" || typeof child === "number" ? String(child) : child}
+      {typeof props.children === "string" || typeof props.children === "number" ? String(props.children) : props.children}
     </Text>
   );
 }

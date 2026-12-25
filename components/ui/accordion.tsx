@@ -67,7 +67,6 @@ export function AccordionItem(props: { value: string; disabled?: boolean; class?
 
 export function AccordionTrigger(props: { class?: string; children?: JSX.Element }) {
   const isOpen = () => AccordionCtx().isOpen(ItemCtx());
-  const child = props.children;
   return (
     <BaseAccordionTrigger
       class={cn(
@@ -76,10 +75,10 @@ export function AccordionTrigger(props: { class?: string; children?: JSX.Element
         props.class,
       )}
     >
-      {typeof child === "string" || typeof child === "number" ? (
-        <Text class="font-medium text-foreground text-sm">{String(child)}</Text>
+      {typeof props.children === "string" || typeof props.children === "number" ? (
+        <Text class="font-medium text-foreground text-sm">{String(props.children)}</Text>
       ) : (
-        child
+        props.children
       )}
       <View
         style={{

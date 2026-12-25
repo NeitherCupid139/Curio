@@ -380,28 +380,48 @@ function ReferenceCard(props: {
             </Text>
           </View>
 
-          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-              <Each of={(props.item.colors ?? []).slice(0, 4)} key={(c) => c}>
-                {(hex) => (
-                  <View
-                    style={{
-                      width: 10,
-                      height: 10,
-                      borderRadius: 5,
-                      backgroundColor: hex(),
-                      borderWidth: 1,
-                      borderColor: C.border,
-                    }}
-                  />
-                )}
-              </Each>
-            </View>
-            <Text style={{ fontFamily: MONO, fontSize: 10.5, color: C.text3 }}>
-              {props.item.width > 0 && props.item.height > 0
-                ? `${props.item.format} · ${props.item.width}×${props.item.height}`
-                : props.item.format}
-            </Text>
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6, overflow: "hidden" }}>
+            {props.showPendingBadge && (props.item.suggestedFolder || (props.item.suggestedTags?.length ?? 0) > 0) ? (
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 0, overflow: "hidden" }}>
+                {props.item.suggestedFolder ? (
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 3, flexShrink: 0 }}>
+                    <Icon name="folder" size={11} color={C.accent} />
+                    <Text style={{ fontFamily: FONT, fontSize: 10.5, fontWeight: "500", color: C.text2 }}>
+                      {props.item.suggestedFolder}
+                    </Text>
+                  </View>
+                ) : null}
+                {(props.item.suggestedTags?.length ?? 0) > 0 ? (
+                  <Text style={{ fontFamily: FONT, fontSize: 10.5, color: C.text3, flex: 1 }}>
+                    {props.item.suggestedTags.slice(0, 3).map((tg) => `#${tg}`).join(" ")}
+                  </Text>
+                ) : null}
+              </View>
+            ) : (
+              <>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                  <Each of={(props.item.colors ?? []).slice(0, 4)} key={(c) => c}>
+                    {(hex) => (
+                      <View
+                        style={{
+                          width: 10,
+                          height: 10,
+                          borderRadius: 5,
+                          backgroundColor: hex(),
+                          borderWidth: 1,
+                          borderColor: C.border,
+                        }}
+                      />
+                    )}
+                  </Each>
+                </View>
+                <Text style={{ fontFamily: MONO, fontSize: 10.5, color: C.text3 }}>
+                  {props.item.width > 0 && props.item.height > 0
+                    ? `${props.item.format} · ${props.item.width}×${props.item.height}`
+                    : props.item.format}
+                </Text>
+              </>
+            )}
           </View>
         </View>
       )}
@@ -685,7 +705,7 @@ export function MasonryGrid(props: {
       }}
       style={{ flex: 1, minHeight: 0, flexDirection: "column" }}
     >
-      {!inReview() && store.hasActiveFilters() && !store.filterOpen() ? (
+      {store.hasActiveFilters() && !store.filterOpen() ? (
         <View
           style={{
             flexShrink: 0,
@@ -708,49 +728,6 @@ export function MasonryGrid(props: {
           <Button size="xs" variant="ghost" onPress={store.clearFilters}>
             {t("filter.clearAll")}
           </Button>
-        </View>
-      ) : null}
-
-      {inReview() && list().length > 0 ? (
-        <View
-          style={{
-            flexShrink: 0,
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            paddingHorizontal: 16,
-            paddingVertical: 10,
-            borderBottomWidth: 1,
-            borderBottomColor: C.border,
-            backgroundColor: C.sidebar,
-            gap: 12,
-          }}
-        >
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-            <Badge variant="info">{t("grid.reviewHeader", { count: list().length })}</Badge>
-          </View>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <Button
-              size="xs"
-              variant={store.reviewViewMode() === "deck" ? "secondary" : "ghost"}
-              onPress={() => store.reviewViewMode.set("deck")}
-            >
-              {t("grid.reviewDeck")}
-            </Button>
-            <Button
-              size="xs"
-              variant={store.reviewViewMode() === "grid" ? "secondary" : "ghost"}
-              onPress={() => store.reviewViewMode.set("grid")}
-            >
-              {t("grid.reviewGrid")}
-            </Button>
-            <Button size="xs" variant="outline" onPress={() => void store.batchClassifyPending()}>
-              {store.batchClassifying() ? t("grid.classifying") : t("grid.classifyUncategorized")}
-            </Button>
-            <Button size="xs" onPress={store.acceptAllPendingInLibrary}>
-              {t("grid.acceptAll")}
-            </Button>
-          </View>
         </View>
       ) : null}
 

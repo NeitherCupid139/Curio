@@ -1,5 +1,5 @@
-// [INPUT]: 依赖 nsgo 的 createAnimatedValue/effect/Image/openUrl/reduceMotion/signal/Text/token/Video/View、nsgo/desktop 的 titleBar、curio/native 的 modelViewportSetZoom、components/ui 的 Badge/Button/Icon/Slider/Tooltip/motion、./ItemContextMenu、./ModelViewer、../i18n、../store 与 ../theme
-// [OUTPUT]: 导出 ImageDetailStage（画布原地共享元素放大舞台：顶栏返回、收藏置顶、AI 整理与右侧详情栏开关、图片与 3D 模型统一底部缩放条、图片右键菜单、内置 3D 模型交互查看器、视频原生播放与 Figma 缩略图/来源打开，支持 FLIP 进退动画）
+// [INPUT]: 依赖 nsh 的 createAnimatedValue/effect/Image/openUrl/reduceMotion/signal/Text/token/Video/View、nsh/desktop 的 titleBar、curio/native 的 modelViewportSetZoom、components/ui 的 Badge/Button/Icon/Popover/Slider/Tooltip/motion、./ItemContextMenu、./ModelViewer、../i18n、../store 与 ../theme
+// [OUTPUT]: 导出 ImageDetailStage（画布原地共享元素放大舞台：顶栏返回、可点击打开版本历史浮层的标题区、收藏置顶、AI 整理与右侧详情栏开关、图片与 3D 模型统一底部缩放条、图片右键菜单、内置 3D 模型交互查看器、视频原生播放与 Figma 缩略图/来源打开，支持 FLIP 进退动画）
 // [POS]: curio/components 的主舞台原地预览层，叠置于主岛屿画布内（非模态弹窗），可与右侧 InspectorSidebar 并排联动展示素材详细参数。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 import {
@@ -20,6 +20,7 @@ import { Badge } from "../../components/ui/badge";
 import { Button } from "../../components/ui/button";
 import { Icon } from "../../components/ui/icon";
 import { EASE_BEZIER, MOTION } from "../../components/ui/motion";
+import { Popover } from "../../components/ui/popover";
 import { Slider } from "../../components/ui/slider";
 import { Tooltip } from "../../components/ui/tooltip";
 import { t } from "../i18n";
@@ -27,6 +28,25 @@ import { formatBytes, type CurioStore } from "../store";
 import { C, FONT, MONO } from "../theme";
 import { ItemContextMenu } from "./ItemContextMenu";
 import { ModelViewer } from "./ModelViewer";
+
+function toFileSrc(path: string): string {
+  if (!path) return "";
+  if (path.startsWith("file://") || path.startsWith("http://") || path.startsWith("https://") || path.startsWith("data:")) {
+    return path;
+  }
+  return `file://${path}`;
+}
+
+function formatShortTime(iso: string): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mi = String(d.getMinutes()).padStart(2, "0");
+  return `${mm}-${dd} ${hh}:${mi}`;
+}
 
 export function ImageDetailStage(props: { store: CurioStore; sidebarOpen: boolean }) {
   const { store } = props;
@@ -40,6 +60,7 @@ export function ImageDetailStage(props: { store: CurioStore; sidebarOpen: boolea
   const zoomAnim = createAnimatedValue(store.detailZoom());
   const stageW = signal(900);
   const stageH = signal(680);
+  const versionMenuOpen = signal(false);
   let closeTimer: ReturnType<typeof setTimeout> | null = null;
   let scrubbingZoom = false;
   let wasOpen = initiallyOpen;
@@ -85,6 +106,7 @@ export function ImageDetailStage(props: { store: CurioStore; sidebarOpen: boolea
       heroScale.timing(1, { duration: MOTION.panelOpen.value, easing: EASE_BEZIER.smoothOut });
     } else if (wasOpen && mounted()) {
       wasOpen = false;
+      versionMenuOpen.set(false);
       if (reduce) {
         queueMicrotask(() => {
           if (!store.detailOpen()) keepMounted.set(false);
@@ -192,7 +214,7 @@ export function ImageDetailStage(props: { store: CurioStore; sidebarOpen: boolea
               flexDirection: "row",
               alignItems: "center",
               justifyContent: "space-between",
-              paddingLeft: props.sidebarOpen ? 14 : titleBar().left > 0 ? titleBar().left + 12 : 14,
+              paddingLeft: props.sidebarOpen ? 14 : titleBar().left > 0 ? Math.max(12, titleBar().left - 2) : 14,
               paddingRight: 14,
               gap: 10,
               borderBottomWidth: 1,
@@ -214,24 +236,157 @@ export function ImageDetailStage(props: { store: CurioStore; sidebarOpen: boolea
               </Button>
             </View>
 
-            {/* 中间标题区（仅此区域承接窗口拖拽） */}
+            {/* 中间标题区：有历史版本时点击标题或版本胶囊打开版本历史浮层，右侧留白承接窗口拖拽 */}
             <View
-              desktop={{ windowDrag: true }}
               style={{
-                flex: 1,
-                minWidth: 0,
                 flexDirection: "row",
                 alignItems: "center",
                 gap: 8,
-                paddingHorizontal: 4,
+                minWidth: 0,
+                flexShrink: 1,
                 overflow: "hidden",
               }}
             >
-              <Text
-                style={{ fontFamily: FONT, fontSize: 13.5, fontWeight: "600", color: C.text, flexShrink: 1 }}
-              >
-                {item()!.title}
-              </Text>
+              {(item()!.versions?.length ?? 0) > 0 ? (
+                <Popover
+                  open={versionMenuOpen()}
+                  onOpenChange={(open) => versionMenuOpen.set(open)}
+                  placement="bottom"
+                  align="start"
+                  contentClass="p-2"
+                  accessibilityLabel={t("detail.versionsAria")}
+                  trigger={
+                    <View
+                      class="hover:bg-accent/60"
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 6,
+                        paddingHorizontal: 8,
+                        paddingVertical: 4,
+                        borderRadius: 8,
+                        backgroundColor: versionMenuOpen() ? C.muted : "transparent",
+                        minWidth: 0,
+                        flexShrink: 1,
+                      }}
+                    >
+                      <Text
+                        style={{ fontFamily: FONT, fontSize: 13.5, fontWeight: "600", color: C.text, flexShrink: 1 }}
+                      >
+                        {item()!.title}
+                      </Text>
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          gap: 3,
+                          paddingHorizontal: 6,
+                          paddingVertical: 2,
+                          borderRadius: 999,
+                          backgroundColor: C.muted,
+                          borderWidth: 1,
+                          borderColor: C.border,
+                          flexShrink: 0,
+                        }}
+                      >
+                        <Icon name="layers" size={11} color={token("muted-foreground")} />
+                        <Text style={{ fontFamily: MONO, fontSize: 10.5, fontWeight: "600", color: C.text2 }}>
+                          {`v${item()!.versions.length}`}
+                        </Text>
+                        <Icon name="chevron-down" size={11} color={token("muted-foreground")} />
+                      </View>
+                    </View>
+                  }
+                >
+                  <View style={{ width: 316, gap: 6 }}>
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        paddingHorizontal: 6,
+                        paddingVertical: 4,
+                        borderBottomWidth: 1,
+                        borderBottomColor: C.border,
+                      }}
+                    >
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                        <Icon name="layers" size={13} color={token("muted-foreground")} />
+                        <Text style={{ fontFamily: FONT, fontSize: 12.5, fontWeight: "600", color: C.text }}>
+                          {t("detail.versionsTitle")}
+                        </Text>
+                      </View>
+                      <Badge variant="secondary">{`${item()!.versions.length}`}</Badge>
+                    </View>
+
+                    <View style={{ gap: 4 }}>
+                      <Each of={item()!.versions} key={(v) => v.id}>
+                        {(v) => {
+                          const isCurrent = () => v().filePath === item()!.filePath;
+                          return (
+                            <View
+                              role="button"
+                              class="hover:bg-accent/60"
+                              onPress={() => {
+                                store.restoreVersion(item()!.id, v());
+                                versionMenuOpen.set(false);
+                              }}
+                              style={{
+                                flexDirection: "row",
+                                alignItems: "center",
+                                gap: 10,
+                                padding: 6,
+                                borderRadius: 8,
+                                borderWidth: 1,
+                                borderColor: isCurrent() ? C.accent : "transparent",
+                                backgroundColor: isCurrent() ? C.muted : "transparent",
+                              }}
+                            >
+                              <Image
+                                src={toFileSrc(v().filePath)}
+                                accessibilityLabel={v().label}
+                                style={{
+                                  width: 38,
+                                  height: 38,
+                                  borderRadius: 6,
+                                  objectFit: "cover",
+                                  backgroundColor: C.muted,
+                                  flexShrink: 0,
+                                }}
+                              />
+                              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                                  <Text
+                                    style={{ fontFamily: FONT, fontSize: 12, fontWeight: "600", color: C.text, flexShrink: 1 }}
+                                  >
+                                    {v().label}
+                                  </Text>
+                                  {isCurrent() ? (
+                                    <Badge variant="secondary">{t("detail.versionCurrent")}</Badge>
+                                  ) : null}
+                                </View>
+                                <Text style={{ fontFamily: MONO, fontSize: 10.5, color: C.text2 }}>
+                                  {`${v().format} · ${v().width}×${v().height} · ${formatBytes(v().sizeBytes)}${formatShortTime(v().createdAt) ? ` · ${formatShortTime(v().createdAt)}` : ""}`}
+                                </Text>
+                              </View>
+                              {isCurrent() ? (
+                                <Icon name="check" size={14} color={C.accent} />
+                              ) : null}
+                            </View>
+                          );
+                        }}
+                      </Each>
+                    </View>
+                  </View>
+                </Popover>
+              ) : (
+                <Text
+                  style={{ fontFamily: FONT, fontSize: 13.5, fontWeight: "600", color: C.text, flexShrink: 1 }}
+                >
+                  {item()!.title}
+                </Text>
+              )}
+
               <Text style={{ fontFamily: MONO, fontSize: 11, color: C.text3, flexShrink: 0 }}>
                 {item()!.kind === "figma"
                   ? item()!.width > 0 && item()!.height > 0
@@ -240,6 +395,9 @@ export function ImageDetailStage(props: { store: CurioStore; sidebarOpen: boolea
                   : `${item()!.format} · ${item()!.width}×${item()!.height} · ${formatBytes(item()!.sizeBytes)}`}
               </Text>
             </View>
+
+            {/* 顶栏中段留白弹性拖动区 */}
+            <View desktop={{ windowDrag: true }} style={{ flex: 1, height: "100%", minWidth: 16 }} />
 
             {/* 右侧快捷工具 */}
             <View style={{ flexDirection: "row", alignItems: "center", gap: 5, flexShrink: 0 }}>
@@ -278,21 +436,19 @@ export function ImageDetailStage(props: { store: CurioStore; sidebarOpen: boolea
                 }
               />
 
-              {store.activeNav() !== "sys:to_review" ? (
-                <Tooltip
-                  content={store.inspectorOpen() ? t("topbar.hideInspector") : t("topbar.showInspector")}
-                  trigger={
-                    <Button
-                      size="icon-sm"
-                      variant={store.inspectorOpen() ? "secondary" : "outline"}
-                      accessibilityLabel={t("topbar.toggleInspector")}
-                      onPress={() => store.inspectorOpen.set(!store.inspectorOpen())}
-                    >
-                      <Icon name="panel-right" size={15} color={token("foreground")} />
-                    </Button>
-                  }
-                />
-              ) : null}
+              <Tooltip
+                content={store.inspectorOpen() ? t("topbar.hideInspector") : t("topbar.showInspector")}
+                trigger={
+                  <Button
+                    size="icon-sm"
+                    variant={store.inspectorOpen() ? "secondary" : "outline"}
+                    accessibilityLabel={t("topbar.toggleInspector")}
+                    onPress={() => store.inspectorOpen.set(!store.inspectorOpen())}
+                  >
+                    <Icon name="panel-right" size={15} color={token("foreground")} />
+                  </Button>
+                }
+              />
             </View>
           </View>
 
@@ -323,6 +479,11 @@ export function ImageDetailStage(props: { store: CurioStore; sidebarOpen: boolea
                   format={item()!.format}
                   onZoomIn={() => stepZoom(0.25)}
                   onZoomOut={() => stepZoom(-0.25)}
+                  onZoomChange={(z) => {
+                    scrubbingZoom = true;
+                    store.detailZoom.set(z);
+                    scrubbingZoom = false;
+                  }}
                   onResetZoom={() => {
                     scrubbingZoom = false;
                     store.detailZoom.set(1);

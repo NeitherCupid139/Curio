@@ -4,6 +4,7 @@
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 import { Clipboard, colorScheme, effect, Scroll, signal, Text, token, View } from "nsh";
 import { appVersion, checkForUpdates, installUpdate, openExternalURL, revealInFinder } from "../native";
+import { pendingUpdateCheck } from "../native/window-state";
 import { Badge } from "../../components/ui/badge";
 import { Button } from "../../components/ui/button";
 import { Dialog, DialogPopup } from "../../components/ui/dialog";
@@ -62,9 +63,9 @@ export function SettingsDialog(props: {
   const searchQuery = signal("");
   const localCfg = signal<VLMConfig>(DEFAULT_VLM_CONFIG);
   const aiTestStatus = signal<"idle" | "ok" | "error">("idle");
-  let initVer = "0.1.0";
+  let initVer = "0.2.0";
   try {
-    initVer = appVersion() || "0.1.0";
+    initVer = appVersion() || "0.2.0";
   } catch {}
   const currentVer = signal(initVer);
   const checkingUpdate = signal(false);
@@ -78,8 +79,13 @@ export function SettingsDialog(props: {
     updateError.set("");
     try {
       const raw = await checkForUpdates();
-      const info = JSON.parse(raw) as UpdateInfoState;
+      const info = JSON.parse(raw) as UpdateInfoState & { error?: string };
       if (info.currentVersion) currentVer.set(info.currentVersion);
+      if (info.error) {
+        updateError.set(info.error);
+        toastManager.add({ title: t("settings.general.updateCheckFailed"), description: info.error, type: "error" });
+        return;
+      }
       updateInfo.set(info);
       if (info.hasUpdate) {
         toastManager.add({ title: t("settings.general.updatesFound", { version: info.latestVersion }), description: info.releaseName || t("settings.general.updatesFromGitHub"), type: "success" });
@@ -101,8 +107,12 @@ export function SettingsDialog(props: {
     installingUpdate.set(true);
     try {
       const raw = await installUpdate(info.assetUrl || "", info.assetName || "", info.htmlUrl || "");
-      const res = JSON.parse(raw || "{}") as { message?: string };
-      toastManager.add({ title: res.message || t("settings.general.updateInstallStarted"), type: "success" });
+      const res = JSON.parse(raw || "{}") as { ok?: boolean; message?: string; error?: string };
+      if (res.ok === false) {
+        toastManager.add({ title: t("settings.general.updateDownloadFailed"), description: res.error || res.message || "", type: "error" });
+      } else {
+        toastManager.add({ title: res.message || t("settings.general.updateInstallStarted"), type: "success" });
+      }
     } catch (err) {
       const msg = String(err instanceof Error ? err.message : err);
       toastManager.add({ title: t("settings.general.updateDownloadFailed"), description: msg, type: "error" });
@@ -112,7 +122,7 @@ export function SettingsDialog(props: {
   };
 
   const handleOpenReleasePage = async () => {
-    const url = updateInfo()?.htmlUrl || "";
+    const url = updateInfo()?.htmlUrl || "https://github.com/NeitherCupid139/Curio/releases";
     try {
       await openExternalURL(url);
     } catch {
@@ -127,11 +137,27 @@ export function SettingsDialog(props: {
     else localCfg.update((c) => ({ ...c, ...patch }));
   };
 
+  let lastUpdateCheckSeq = pendingUpdateCheck();
+  effect(() => {
+    const seq = pendingUpdateCheck();
+    if (seq !== lastUpdateCheckSeq) {
+      lastUpdateCheckSeq = seq;
+      queueMicrotask(() => {
+        tab.set("general");
+        searchQuery.set("");
+        void handleCheckUpdate();
+      });
+    }
+  });
+
   effect(() => {
     const isOpen = props.open;
     if (isOpen && !wasOpen) {
       queueMicrotask(() => {
-        if (props.store) tab.set(props.store.settingsInitialTab() === "vlm" ? "ai" : "general");
+        if (props.store) {
+          const initial = props.store.settingsInitialTab();
+          tab.set(initial === "vlm" ? "ai" : initial === "library" ? "library" : "general");
+        }
         searchQuery.set("");
       });
     }
@@ -142,7 +168,6 @@ export function SettingsDialog(props: {
   const localeSelectItems: SelectOption[] = LOCALE_OPTIONS.map((opt) => ({
     value: opt.value,
     title: opt.label,
-    iconName: "globe",
   }));
 
   const searchResults = () => {

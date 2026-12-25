@@ -37,10 +37,9 @@ export function Meter(props: {
 }
 
 export function MeterLabel(props: BoxProps) {
-  const child = props.children;
   return (
     <Text class={cn("font-medium text-foreground text-sm", props.class)}>
-      {typeof child === "string" || typeof child === "number" ? String(child) : child}
+      {typeof props.children === "string" || typeof props.children === "number" ? String(props.children) : props.children}
     </Text>
   );
 }

@@ -39,6 +39,9 @@ fn library_path() -> PathBuf {
     if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
         return PathBuf::from(xdg).join("curio/library.json");
     }
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home).join(".local/share/curio/library.json");
+    }
     PathBuf::from("library.json")
 }
 
@@ -55,7 +58,7 @@ fn save_state(state: &Value) -> io::Result<()> {
     if let Some(parent) = p.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = p.with_extension("json.tmp");
+    let tmp = p.with_extension(format!("json.{}.{}.tmp", std::process::id(), chrono_stamp()));
     let raw = serde_json::to_string_pretty(state).unwrap_or_else(|_| "{}".to_owned());
     fs::write(&tmp, raw)?;
     fs::rename(tmp, p)
@@ -145,6 +148,13 @@ fn handle_tool_call(name: &str, args: &Value) -> Value {
             if let Some(arr) = state["folders"].as_array_mut() {
                 arr.retain(|f| f["id"].as_str() != Some(id));
             }
+            if let Some(items) = state["items"].as_array_mut() {
+                for it in items.iter_mut() {
+                    if let Some(fids) = it["folderIds"].as_array_mut() {
+                        fids.retain(|f| f.as_str() != Some(id));
+                    }
+                }
+            }
             let after = state["folders"].as_array().map(|a| a.len()).unwrap_or(0);
             let _ = save_state(&state);
             json!({ "ok": after < before, "removed": before.saturating_sub(after) })
@@ -212,12 +222,21 @@ fn handle_tool_call(name: &str, args: &Value) -> Value {
                         .map(|s| s.to_string_lossy().into_owned())
                         .unwrap_or_else(|| id.clone())
                 });
-            let kind = match ext.as_str() {
-                "mp4" | "mov" | "m4v" | "webm" => "video",
-                "glb" | "gltf" | "obj" | "stl" => "model",
-                "fig" => "figma",
-                "psd" => "document",
-                _ => "image",
+            let (kind, mime_type) = match ext.as_str() {
+                "mp4" | "m4v" => ("video", "video/mp4"),
+                "mov" => ("video", "video/quicktime"),
+                "webm" => ("video", "video/webm"),
+                "glb" => ("model", "model/gltf-binary"),
+                "gltf" => ("model", "model/gltf+json"),
+                "obj" => ("model", "model/obj"),
+                "stl" => ("model", "model/stl"),
+                "fig" => ("figma", "application/octet-stream"),
+                "psd" => ("document", "image/vnd.adobe.photoshop"),
+                "jpg" | "jpeg" => ("image", "image/jpeg"),
+                "webp" => ("image", "image/webp"),
+                "gif" => ("image", "image/gif"),
+                "svg" => ("image", "image/svg+xml"),
+                _ => ("image", "image/png"),
             };
             let uri = format!("file://{}", dst_path.to_string_lossy());
             let item = json!({
@@ -225,10 +244,10 @@ fn handle_tool_call(name: &str, args: &Value) -> Value {
                 "title": title,
                 "kind": kind,
                 "format": ext.to_ascii_uppercase(),
-                "mimeType": format!("{kind}/{ext}"),
+                "mimeType": mime_type,
                 "filePath": dst_path.to_string_lossy(),
                 "previewUri": uri,
-                "thumbUri": uri,
+                "thumbUri": if kind == "image" { uri.clone() } else { String::new() },
                 "sourceUrl": "",
                 "width": 0,
                 "height": 0,
@@ -243,7 +262,7 @@ fn handle_tool_call(name: &str, args: &Value) -> Value {
                 "note": args["note"].as_str().unwrap_or(""),
                 "summary": "",
                 "colors": [],
-                "addedAt": format!("{}", chrono_stamp()),
+                "addedAt": iso_now_utc(),
                 "reviewStatus": "pending",
                 "importMode": "copy",
                 "versions": []
@@ -318,6 +337,29 @@ fn chrono_stamp() -> u128 {
         .unwrap_or(0)
 }
 
+fn iso_now_utc() -> String {
+    let millis = chrono_stamp();
+    let secs = (millis / 1000) as i64;
+    let ms = (millis % 1000) as u32;
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
+    let ss = rem % 60;
+    // Civil date from Unix epoch days (Howard Hinnant algorithm).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}.{ms:03}Z")
+}
+
 fn run_mcp_stdio() {
     let stdin = io::stdin();
     let mut stdout = io::stdout();
@@ -336,7 +378,7 @@ fn run_mcp_stdio() {
                 "id": id,
                 "result": {
                     "protocolVersion": "2024-11-05",
-                    "serverInfo": { "name": "curio-mcp", "version": "0.1.0" },
+                    "serverInfo": { "name": "curio-mcp", "version": "0.2.0" },
                     "capabilities": { "tools": {} }
                 }
             }),
@@ -371,7 +413,7 @@ fn run_mcp_stdio() {
                     }
                 })
             }
-            "notifications/initialized" => continue,
+            _ if method.starts_with("notifications/") || id.is_null() => continue,
             _ => json!({
                 "jsonrpc": "2.0",
                 "id": id,

@@ -64,7 +64,6 @@ export function Toggle(props: ToggleProps) {
   const variantOf = () => props.variant ?? groupCtx.variantOf?.() ?? "default";
   const sizeOf = () => props.size ?? groupCtx.sizeOf?.() ?? "default";
   const orientationOf = () => groupCtx.orientationOf?.() ?? "horizontal";
-  const child = props.children;
   return (
     <View
       role="button"
@@ -105,15 +104,15 @@ export function Toggle(props: ToggleProps) {
           style={{ opacity: 0.8, marginHorizontal: -2 }}
         />
       ) : null}
-      {typeof child === "string" || typeof child === "number" ? (
+      {typeof props.children === "string" || typeof props.children === "number" ? (
         <Text
           class="font-medium text-sm text-foreground"
           classList={{ "text-accent-foreground": isPressed() }}
         >
-          {String(child)}
+          {String(props.children)}
         </Text>
       ) : (
-        child
+        props.children
       )}
     </View>
   );

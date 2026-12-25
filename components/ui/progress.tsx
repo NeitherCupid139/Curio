@@ -39,10 +39,9 @@ export function Progress(props: {
 }
 
 export function ProgressLabel(props: BoxProps) {
-  const child = props.children;
   return (
     <Text class={cn("font-medium text-sm", props.class)}>
-      {typeof child === "string" || typeof child === "number" ? String(child) : child}
+      {typeof props.children === "string" || typeof props.children === "number" ? String(props.children) : props.children}
     </Text>
   );
 }

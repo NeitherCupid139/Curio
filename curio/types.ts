@@ -10,6 +10,9 @@ export interface ItemVersion {
   label: string;
   filePath: string;
   format: string;
+  mimeType?: string;
+  sha256?: string;
+  colors?: string[];
   width: number;
   height: number;
   sizeBytes: number;
@@ -145,6 +148,8 @@ export interface LibraryState {
   themeId?: ThemeId;
   locale?: Locale;
   onboardingCompleted?: boolean;
+  cardMinimal?: boolean;
+  layoutMode?: LayoutMode;
 }
 
 export interface VLMClassifyResult {
@@ -157,7 +162,7 @@ export interface VLMClassifyResult {
 
 export interface ImageToolRequest {
   itemId: string;
-  action: "compress" | "convert" | "resize" | "rotate" | "flip" | "crop" | "strip_exif";
+  action: "compress" | "convert" | "resize" | "rotate" | "flip" | "crop" | "adjust" | "frame" | "strip_exif";
   outputMode: "version" | "new_item";
   quality?: number;
   targetFormat?: "jpeg" | "png" | "webp";
@@ -166,7 +171,22 @@ export interface ImageToolRequest {
   scalePercent?: number;
   rotateDegrees?: 90 | 180 | 270;
   flipAxis?: "horizontal" | "vertical";
-  cropAspect?: "1:1" | "4:3" | "16:9" | "3:4";
+  cropAspect?: "1:1" | "4:3" | "16:9" | "3:4" | "9:16" | "3:2" | "custom";
+  cropX?: number;
+  cropY?: number;
+  cropW?: number;
+  cropH?: number;
+  brightness?: number;
+  contrast?: number;
+  hueRotate?: number;
+  blur?: number;
+  sharpen?: number;
+  grayscale?: boolean;
+  invert?: boolean;
+  padding?: number;
+  borderRadius?: number;
+  bgHex?: string;
+  opLabel?: string;
 }
 
 export interface ImageToolResult {
@@ -175,6 +195,9 @@ export interface ImageToolResult {
   previewUri: string;
   thumbUri?: string;
   format: string;
+  mimeType?: string;
+  sha256?: string;
+  colors?: string[];
   width: number;
   height: number;
   beforeBytes: number;

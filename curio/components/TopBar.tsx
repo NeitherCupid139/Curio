@@ -1,8 +1,8 @@
 // [INPUT]: 依赖 nsh 的 Text/token/View、nsh/desktop 的 titleBar、components/ui 的 Button/ButtonFace/Icon/Input/Popover/Tabs/TabsList/TabsTab/Tooltip、../store、../theme 与 ../types
-// [OUTPUT]: 导出 TopBar（单行顶栏：侧栏展开钮、视图标题与计数；非待审核视图展示搜索框、筛选、排布与排序双行菜单、纯图切换与右侧详情栏开关）
-// [POS]: curio/components 的主舞台顶栏，待审核视图隐藏无意义的搜索/筛选/排布/纯图控件保持聚焦。
+// [OUTPUT]: 导出 TopBar（单行顶栏：侧栏展开钮、视图标题与计数、搜索框、筛选、排布与排序双行视图菜单（待审核视图附带转盘模式）、信息卡片/纯图切换与右侧详情栏开关）
+// [POS]: curio/components 的主舞台顶栏，全视图统一提供检索、筛选、排布排序与信息卡片切换。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
-import { Text, token, View } from "nsh";
+import { Text, token, View, type InputRef } from "nsh";
 import { titleBar } from "nsh/desktop";
 import { Button, ButtonFace } from "../../components/ui/button";
 import { Icon } from "../../components/ui/icon";
@@ -27,10 +27,13 @@ export function TopBar(props: {
   count: number;
   sidebarOpen: boolean;
   onToggleSidebar: () => void;
+  searchInputRef?: (ref: InputRef) => void;
 }) {
   const { store } = props;
   const inReview = () => store.activeNav() === "sys:to_review";
-  const currentLayoutIcon = () => LAYOUT_ICON[store.layoutMode()];
+  const inReviewDeck = () => inReview() && store.reviewViewMode() === "deck";
+  const activeLayoutKey = () => (inReviewDeck() ? "deck" : store.layoutMode());
+  const currentLayoutIcon = () => (inReviewDeck() ? "layers" : LAYOUT_ICON[store.layoutMode()]);
   const currentSort = (): SortKey => {
     const s = store.sortBy();
     return s === "title" || s === "size" ? s : "newest";
@@ -38,14 +41,13 @@ export function TopBar(props: {
 
   return (
     <View
-      desktop={{ windowDrag: true }}
       style={{
         height: 42,
         flexShrink: 0,
         flexDirection: "row",
         alignItems: "center",
         justifyContent: "space-between",
-        paddingLeft: props.sidebarOpen ? 16 : titleBar().left > 0 ? titleBar().left + 12 : 12,
+        paddingLeft: props.sidebarOpen ? 16 : titleBar().left > 0 ? Math.max(12, titleBar().left - 2) : 12,
         paddingRight: 14,
         gap: 10,
         borderBottomWidth: 1,
@@ -84,11 +86,11 @@ export function TopBar(props: {
       {/* 顶栏中段留白弹性拖动区 */}
       <View desktop={{ windowDrag: true }} style={{ flex: 1, height: "100%", minWidth: 16 }} />
 
-      {inReview() ? null : (
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
           <View style={{ width: 224, position: "relative", justifyContent: "center" }}>
             <Input
               size="sm"
+              inputRef={props.searchInputRef}
               value={store.searchQuery()}
               onChange={(v) => store.searchQuery.set(v)}
               placeholder={t("topbar.searchPlaceholder")}
@@ -158,17 +160,32 @@ export function TopBar(props: {
               </ButtonFace>
             }
           >
-            <View style={{ width: 292, gap: 12 }}>
-              {/* 第一行：排布方式 Tab */}
+            <View style={{ width: inReview() ? 356 : 292, gap: 12 }}>
+              {/* 第一行：排布方式 Tab（待审核视图附加转盘模式） */}
               <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
                 <Text style={{ fontFamily: FONT, fontSize: 12, fontWeight: "500", color: C.text2, minWidth: 38 }}>
                   {t("topbar.layout")}
                 </Text>
                 <Tabs
-                  value={store.layoutMode()}
-                  onChange={(v) => store.layoutMode.set(v as LayoutMode)}
+                  value={activeLayoutKey()}
+                  onChange={(v) => {
+                    if (v === "deck") {
+                      store.reviewViewMode.set("deck");
+                    } else {
+                      store.reviewViewMode.set("grid");
+                      store.layoutMode.set(v as LayoutMode);
+                    }
+                  }}
                 >
                   <TabsList>
+                    {inReview() ? (
+                      <TabsTab value="deck">
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                          <Icon name="layers" size={13} color={token("foreground")} />
+                          <Text style={{ fontFamily: FONT, fontSize: 11.5 }}>{t("grid.reviewDeck")}</Text>
+                        </View>
+                      </TabsTab>
+                    ) : null}
                     <TabsTab value="masonry">
                       <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
                         <Icon name="columns" size={13} color={token("foreground")} />
@@ -211,20 +228,27 @@ export function TopBar(props: {
           </Popover>
 
           <Tooltip
-            content={store.cardMinimal() ? t("topbar.cardMinimalOff") : t("topbar.cardMinimalOn")}
+            content={store.cardMinimal() || inReviewDeck() ? t("topbar.cardMinimalOff") : t("topbar.cardMinimalOn")}
             trigger={
               <Button
                 size="icon-sm"
-                variant={store.cardMinimal() ? "secondary" : "ghost"}
+                variant={!store.cardMinimal() && !inReviewDeck() ? "secondary" : "ghost"}
                 accessibilityLabel={t("topbar.toggleMinimal")}
-                onPress={() => store.cardMinimal.set(!store.cardMinimal())}
+                onPress={() => {
+                  if (inReviewDeck()) {
+                    store.reviewViewMode.set("grid");
+                    store.cardMinimal.set(false);
+                  } else {
+                    store.cardMinimal.set(!store.cardMinimal());
+                  }
+                }}
               >
                 <Icon name="image" size={15} color={token("foreground")} />
               </Button>
             }
           />
 
-          {store.detailOpen() || store.inspectorOpen() ? (
+          {inReview() || store.detailOpen() || store.inspectorOpen() ? (
             <Tooltip
               content={store.inspectorOpen() ? t("topbar.hideInspector") : t("topbar.showInspector")}
               trigger={
@@ -240,7 +264,6 @@ export function TopBar(props: {
             />
           ) : null}
         </View>
-      )}
     </View>
   );
 }

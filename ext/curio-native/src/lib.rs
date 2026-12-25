@@ -1,5 +1,6 @@
-//! Minimal Rust nshm for Curio: binary media processing, hashing, atomic large-file I/O,
-//! region screenshot, thumbnail extraction, and external library change detection.
+//! Minimal Rust nshm for Curio: native wgpu 3D model renderer (nsh-gpu), Kubai vector icons,
+//! binary media processing, hashing, atomic large-file I/O, region screenshot, thumbnail
+//! extraction, orphan host-window guard, and external library change detection.
 //! Everything NSH TSX can do directly (UI, state, Tray, Menu, Window, fetch VLM, updater,
 //! i18n, Clipboard, FileDialog, openPath/revealPath) lives in TypeScript.
 
@@ -15,91 +16,27 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use base64::Engine as _;
 use image::imageops::FilterType;
 use image::{DynamicImage, GenericImageView, ImageFormat, ImageReader};
-use nsh_base::theme;
 use nsh_core::prelude::*;
+use nsh_gpu::GpuRegistry as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 mod kubai;
 mod kubai_data;
+mod model_viewer;
 
 static LIBRARY_VERSION: AtomicU64 = AtomicU64::new(1);
 static WATCH_STARTED: OnceLock<Mutex<bool>> = OnceLock::new();
+static LAST_LOCAL_LIB_SIG: OnceLock<Mutex<Option<(SystemTime, u64)>>> = OnceLock::new();
 
-/// Exported to TSX as `import { CurioNative, KubaiIcon, ModelViewport } from "curio-native"`.
+/// Exported to TSX as `import { CurioNative, KubaiIcon } from "curio-native"`
+/// plus GPU view renderer `"curio/model-viewport"` via `gpuView(...)`.
 #[native_module("curio-native")]
 fn native(registry: &mut Registry) {
     registry
-        .register::<ModelViewport>()
+        .gpu_renderer("curio/model-viewport", model_viewer::ModelGpuRenderer::new)
         .register::<kubai::KubaiIcon>()
         .module::<CurioNative>();
-}
-
-/// Props for [`ModelViewport`].
-#[derive(Debug, Clone, PartialEq, Props)]
-pub struct ModelViewportProps {
-    /// Absolute path to the 3D model file (GLB/glTF/OBJ/STL).
-    pub src: Prop<SharedString>,
-    /// Visual style: "pbr" | "clay" | "wireframe".
-    #[props(default)]
-    pub mode: Prop<SharedString>,
-    /// Zoom factor (0.5 - 3.0).
-    #[props(default)]
-    pub zoom: Prop<f64>,
-}
-
-/// Events emitted by [`ModelViewport`].
-#[derive(Debug, Clone, PartialEq, Event)]
-pub enum ModelViewportEvent {
-    /// Fired when the user double-clicks or requests opening externally.
-    OpenExternal,
-}
-
-/// Placeholder native viewport for 3D model files (GLB/glTF/OBJ/STL).
-/// Keeps the TSX API boundary ready for a future wgpu renderer.
-#[component]
-pub fn ModelViewport(props: ModelViewportProps, cx: Scope<ModelViewportEvent>) -> impl IntoElement {
-    let src = props.src;
-    let label = move || {
-        let s = src.get();
-        Path::new(s.as_str())
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "3D Model".to_owned())
-    };
-
-    view()
-        .size_full()
-        .items_center()
-        .justify_center()
-        .gap_3()
-        .bg(move || theme().muted)
-        .rounded_xl()
-        .child(
-            text(label)
-                .text_sm()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || theme().foreground),
-        )
-        .child(
-            text("Native 3D viewport migration pending (wgpu)")
-                .text_xs()
-                .text_color(move || theme().muted_foreground),
-        )
-        .child(
-            view()
-                .px_3()
-                .py_1p5()
-                .rounded_lg()
-                .bg(move || theme().primary)
-                .on_press(move || cx.emit(ModelViewportEvent::OpenExternal))
-                .child(
-                    text("Open in Preview")
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || theme().primary_foreground),
-                ),
-        )
 }
 
 #[derive(Serialize)]
@@ -129,6 +66,16 @@ struct ProcessImageReq {
     rotate_deg: Option<i32>,
     flip_h: Option<bool>,
     flip_v: Option<bool>,
+    brightness: Option<i32>,
+    contrast: Option<f32>,
+    hue_rotate: Option<i32>,
+    blur: Option<f32>,
+    sharpen: Option<f32>,
+    grayscale: Option<bool>,
+    invert: Option<bool>,
+    padding: Option<u32>,
+    border_radius: Option<u32>,
+    bg_hex: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -235,6 +182,109 @@ fn copy_dir_all(src: &Path, dst: &Path) -> Result<u64, String> {
     Ok(count)
 }
 
+fn parse_hex_rgba(hex: &str) -> Option<[u8; 4]> {
+    let s = hex.trim().trim_start_matches('#');
+    if s.eq_ignore_ascii_case("transparent") || s.is_empty() {
+        return Some([0, 0, 0, 0]);
+    }
+    if !s.is_ascii() {
+        return None;
+    }
+    if s.len() == 6 {
+        let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+        return Some([r, g, b, 255]);
+    }
+    if s.len() == 8 {
+        let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+        let a = u8::from_str_radix(&s[6..8], 16).ok()?;
+        return Some([r, g, b, a]);
+    }
+    None
+}
+
+fn apply_frame_and_radius(img: DynamicImage, padding: u32, radius: u32, bg_hex: Option<&str>) -> DynamicImage {
+    let mut src = img.to_rgba8();
+    let (sw, sh) = src.dimensions();
+    let r = radius.min(sw / 2).min(sh / 2) as f32;
+
+    if r > 0.5 {
+        let rw = sw as f32;
+        let rh = sh as f32;
+        for y in 0..sh {
+            let fy = y as f32 + 0.5;
+            let dy = if fy < r {
+                r - fy
+            } else if fy > rh - r {
+                fy - (rh - r)
+            } else {
+                0.0
+            };
+            if dy <= 0.0 {
+                continue;
+            }
+            for x in 0..sw {
+                let fx = x as f32 + 0.5;
+                let dx = if fx < r {
+                    r - fx
+                } else if fx > rw - r {
+                    fx - (rw - r)
+                } else {
+                    0.0
+                };
+                if dx <= 0.0 {
+                    continue;
+                }
+                let dist = (dx * dx + dy * dy).sqrt();
+                if dist > r + 0.5 {
+                    src.get_pixel_mut(x, y)[3] = 0;
+                } else if dist > r - 0.5 {
+                    let cov = (r + 0.5 - dist).clamp(0.0, 1.0);
+                    let px = src.get_pixel_mut(x, y);
+                    px[3] = ((px[3] as f32) * cov).round() as u8;
+                }
+            }
+        }
+    }
+
+    let pad = padding.min(400);
+    let bg = bg_hex.and_then(parse_hex_rgba).unwrap_or([0, 0, 0, 0]);
+    if pad == 0 && bg[3] == 0 {
+        return DynamicImage::ImageRgba8(src);
+    }
+
+    let nw = sw + pad * 2;
+    let nh = sh + pad * 2;
+    let mut canvas = image::RgbaImage::from_pixel(nw, nh, image::Rgba(bg));
+    for y in 0..sh {
+        for x in 0..sw {
+            let fg = src.get_pixel(x, y).0;
+            let fa = fg[3] as f32 / 255.0;
+            if fa <= 0.0 {
+                continue;
+            }
+            let dst = canvas.get_pixel_mut(x + pad, y + pad);
+            if fa >= 0.999 || dst[3] == 0 {
+                *dst = image::Rgba(fg);
+            } else {
+                let ba = dst[3] as f32 / 255.0;
+                let out_a = fa + ba * (1.0 - fa);
+                if out_a > 0.0 {
+                    for c in 0..3 {
+                        let v = (fg[c] as f32 * fa + dst[c] as f32 * ba * (1.0 - fa)) / out_a;
+                        dst[c] = v.round().clamp(0.0, 255.0) as u8;
+                    }
+                    dst[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    }
+    DynamicImage::ImageRgba8(canvas)
+}
+
 fn save_dynamic_image(img: &DynamicImage, dst: &Path, format_hint: Option<&str>, quality: u8) -> Result<(), String> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -306,6 +356,12 @@ impl CurioNative {
             let _ = fs::remove_file(&tmp);
         }
         if ok && p.file_name().and_then(|n| n.to_str()) == Some("library.json") {
+            let sig = fs::metadata(p)
+                .ok()
+                .and_then(|m| Some((m.modified().ok()?, m.len())));
+            if let Ok(mut guard) = LAST_LOCAL_LIB_SIG.get_or_init(|| Mutex::new(None)).lock() {
+                *guard = sig;
+            }
             LIBRARY_VERSION.fetch_add(1, Ordering::SeqCst);
         }
         ok
@@ -395,14 +451,24 @@ impl CurioNative {
             let mut out = img;
             match req.op.as_str() {
                 "resize" => {
-                    let w = req.width.unwrap_or(out.width()).max(1);
-                    let h = req.height.unwrap_or(out.height()).max(1);
-                    out = out.resize_exact(w, h, FilterType::Lanczos3);
+                    let (ow, oh) = out.dimensions();
+                    let (w, h) = match (req.width, req.height) {
+                        (Some(w), Some(h)) if w > 0 && h > 0 => (w, h),
+                        (Some(w), _) if w > 0 => (w, ((oh as f64) * (w as f64) / (ow.max(1) as f64)).round().max(1.0) as u32),
+                        (_, Some(h)) if h > 0 => (((ow as f64) * (h as f64) / (oh.max(1) as f64)).round().max(1.0) as u32, h),
+                        _ => (ow.max(1), oh.max(1)),
+                    };
+                    out = out.resize_exact(w.clamp(1, 16384), h.clamp(1, 16384), FilterType::Lanczos3);
                 }
-                "crop" | "transform" => {
+                "crop" | "transform" | "rotate" | "flip" => {
                     if let (Some(x), Some(y), Some(w), Some(h)) = (req.crop_x, req.crop_y, req.crop_w, req.crop_h) {
-                        if w > 0 && h > 0 {
-                            out = out.crop_imm(x, y, w, h);
+                        let (ow, oh) = out.dimensions();
+                        if w > 0 && h > 0 && ow > 0 && oh > 0 {
+                            let cx = x.min(ow.saturating_sub(1));
+                            let cy = y.min(oh.saturating_sub(1));
+                            let cw = w.min(ow - cx).max(1);
+                            let ch = h.min(oh - cy).max(1);
+                            out = out.crop_imm(cx, cy, cw, ch);
                         }
                     }
                     match req.rotate_deg.unwrap_or(0).rem_euclid(360) {
@@ -418,8 +484,46 @@ impl CurioNative {
                         out = out.flipv();
                     }
                 }
+                "adjust" => {
+                    if let Some(b) = req.brightness {
+                        if b != 0 {
+                            out = out.brighten(b.clamp(-100, 100));
+                        }
+                    }
+                    if let Some(c) = req.contrast {
+                        if c.abs() > 0.1 {
+                            out = out.adjust_contrast(c.clamp(-100.0, 100.0));
+                        }
+                    }
+                    if let Some(h) = req.hue_rotate {
+                        if h != 0 {
+                            out = out.huerotate(h);
+                        }
+                    }
+                    if let Some(sigma) = req.blur {
+                        if sigma > 0.05 {
+                            out = out.blur(sigma.clamp(0.1, 12.0));
+                        }
+                    }
+                    if let Some(sigma) = req.sharpen {
+                        if sigma > 0.05 {
+                            out = out.unsharpen(sigma.clamp(0.1, 6.0), 2);
+                        }
+                    }
+                    if req.grayscale.unwrap_or(false) {
+                        out = out.grayscale();
+                    }
+                    if req.invert.unwrap_or(false) {
+                        out.invert();
+                    }
+                }
+                "frame" => {
+                    let pad = req.padding.unwrap_or(0);
+                    let radius = req.border_radius.unwrap_or(0);
+                    out = apply_frame_and_radius(out, pad, radius, req.bg_hex.as_deref());
+                }
                 _ => {
-                    // compress / convert / stripExif: re-encoding strips metadata automatically.
+                    // compress / convert / strip_exif: re-encoding strips metadata automatically.
                 }
             }
 
@@ -472,22 +576,54 @@ impl CurioNative {
         }
     }
 
-    /// Copies a local image file to the system clipboard on macOS.
+    /// Copies a local image file to the system clipboard on macOS (converting non-PNG images to PNG first).
     pub fn copy_image_to_clipboard(path: String) -> bool {
         #[cfg(target_os = "macos")]
         {
-            if !Path::new(&path).exists() {
+            let src = Path::new(&path);
+            if !src.exists() {
                 return false;
             }
-            let escaped = path.replace('\\', "\\\\").replace('"', "\\\"");
+            let is_png = src
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+            let mut temp_png: Option<PathBuf> = None;
+            let effective_path = if is_png {
+                path.clone()
+            } else {
+                let Ok(img) = ImageReader::open(src)
+                    .and_then(|r| r.with_guessed_format())
+                    .map_err(|_| ())
+                    .and_then(|r| r.decode().map_err(|_| ()))
+                else {
+                    return false;
+                };
+                let nanos = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let tmp = std::env::temp_dir().join(format!("curio_clip_{nanos}.png"));
+                if img.save_with_format(&tmp, ImageFormat::Png).is_err() {
+                    return false;
+                }
+                let s = tmp.to_string_lossy().into_owned();
+                temp_png = Some(tmp);
+                s
+            };
+            let escaped = effective_path.replace('\\', "\\\\").replace('"', "\\\"");
             let script = format!(
                 "set the clipboard to (read (POSIX file \"{escaped}\") as «class PNGf»)"
             );
-            return Command::new("/usr/bin/osascript")
+            let ok = Command::new("/usr/bin/osascript")
                 .args(["-e", &script])
                 .status()
                 .map(|s| s.success())
                 .unwrap_or(false);
+            if let Some(tmp) = temp_png {
+                let _ = fs::remove_file(tmp);
+            }
+            return ok;
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -574,6 +710,95 @@ impl CurioNative {
         kubai::render_kubai_svg(&name, &accent_hex).unwrap_or_default()
     }
 
+    /// Parses a 3D model file (GLB/glTF/OBJ/STL) and returns JSON geometry stats.
+    pub fn get_model_info(path: String) -> String {
+        let stats = model_viewer::inspect_model_info(&path);
+        serde_json::to_string(&stats).unwrap_or_else(|_| {
+            r#"{"triangles":0,"vertices":0,"meshes":0}"#.to_owned()
+        })
+    }
+
+    /// Switches macOS `NSApplication` activation policy between `Regular` (shown in Dock)
+    /// and `Accessory` (menu-bar tray only, hidden from Dock) when the main window hides/shows.
+    pub fn set_dock_visible(visible: bool) {
+        #[cfg(target_os = "macos")]
+        {
+            fn apply_on_main(mtm: objc2::MainThreadMarker, visible: bool) {
+                use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+
+                let app = NSApplication::sharedApplication(mtm);
+                let policy = if visible {
+                    NSApplicationActivationPolicy::Regular
+                } else {
+                    NSApplicationActivationPolicy::Accessory
+                };
+                app.setActivationPolicy(policy);
+                if visible {
+                    app.activate();
+                }
+            }
+
+            if let Some(mtm) = objc2::MainThreadMarker::new() {
+                apply_on_main(mtm, visible);
+            } else {
+                dispatch2::DispatchQueue::main().exec_async(move || {
+                    if let Some(mtm) = objc2::MainThreadMarker::new() {
+                        apply_on_main(mtm, visible);
+                    }
+                });
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = visible;
+        }
+    }
+
+    /// Hides and neutralizes NSH 0.11's implicit borderless 1200x800 host window on macOS
+    /// so closing the main `<Window id="main">` or triggering Dock reopen never leaves a
+    /// blank white rectangle behind.
+    pub fn dismiss_orphan_host_windows() {
+        #[cfg(target_os = "macos")]
+        {
+            fn sweep_on_main(mtm: objc2::MainThreadMarker) {
+                use objc2_app_kit::{NSApplication, NSColor, NSWindowStyleMask};
+
+                let app = NSApplication::sharedApplication(mtm);
+                let windows = app.windows();
+                for win in windows.iter() {
+                    let is_nsh_window = win
+                        .class()
+                        .name()
+                        .to_str()
+                        .is_ok_and(|name| name == "NshWindow");
+                    if !is_nsh_window {
+                        continue;
+                    }
+                    // Declared `<Window id="main">` has `Titled`; `curio-notch` is `NshPanel`
+                    // at screenSaver level. Only NSH's invisible host root window is an
+                    // `NshWindow` with `Borderless` styleMask at normal level (0).
+                    if win.styleMask() == NSWindowStyleMask::Borderless && win.level() == 0 {
+                        win.setOpaque(false);
+                        win.setBackgroundColor(Some(&NSColor::clearColor()));
+                        win.setAlphaValue(0.0);
+                        win.setIgnoresMouseEvents(true);
+                        win.orderOut(None);
+                    }
+                }
+            }
+
+            if let Some(mtm) = objc2::MainThreadMarker::new() {
+                sweep_on_main(mtm);
+            } else {
+                dispatch2::DispatchQueue::main().exec_async(|| {
+                    if let Some(mtm) = objc2::MainThreadMarker::new() {
+                        sweep_on_main(mtm);
+                    }
+                });
+            }
+        }
+    }
+
     /// Returns global pointer coordinates in primary-display top-left points as `"x,y"`.
     pub fn cursor_pos() -> String {
         #[cfg(target_os = "macos")]
@@ -636,11 +861,124 @@ impl CurioNative {
                     .and_then(|m| Some((m.modified().ok()?, m.len())));
                 if cur_sig != last_sig {
                     last_sig = cur_sig;
-                    if cur_sig.is_some() {
+                    let is_local_self_write = LAST_LOCAL_LIB_SIG
+                        .get_or_init(|| Mutex::new(None))
+                        .lock()
+                        .ok()
+                        .is_some_and(|g| *g == cur_sig);
+                    if cur_sig.is_some() && !is_local_self_write {
                         LIBRARY_VERSION.fetch_add(1, Ordering::SeqCst);
                     }
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{Rgba, RgbaImage};
+
+    fn write_test_png(path: &Path, w: u32, h: u32) {
+        let mut img = RgbaImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                img.put_pixel(x, y, Rgba([((x * 3) % 255) as u8, ((y * 5) % 255) as u8, 120, 255]));
+            }
+        }
+        img.save_with_format(path, ImageFormat::Png).unwrap();
+    }
+
+    #[test]
+    fn process_image_custom_crop_adjust_frame_and_resize() {
+        let dir = std::env::temp_dir().join(format!("curio_img_tool_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let src = dir.join("src.png");
+        write_test_png(&src, 120, 80);
+
+        // 1. Custom crop (x=10, y=5, w=50, h=40)
+        let crop_dst = dir.join("crop.png");
+        let crop_req = serde_json::json!({
+            "srcPath": src,
+            "dstPath": crop_dst,
+            "op": "crop",
+            "format": "png",
+            "cropX": 10,
+            "cropY": 5,
+            "cropW": 50,
+            "cropH": 40
+        });
+        let crop_res: serde_json::Value =
+            serde_json::from_str(&CurioNative::process_image(crop_req.to_string())).unwrap();
+        assert_eq!(crop_res["ok"], true);
+        assert_eq!(crop_res["width"], 50);
+        assert_eq!(crop_res["height"], 40);
+
+        // 2. Color adjust (brightness + contrast + grayscale)
+        let adj_dst = dir.join("adjust.png");
+        let adj_req = serde_json::json!({
+            "srcPath": src,
+            "dstPath": adj_dst,
+            "op": "adjust",
+            "format": "png",
+            "brightness": 15,
+            "contrast": 10.0,
+            "grayscale": true
+        });
+        let adj_res: serde_json::Value =
+            serde_json::from_str(&CurioNative::process_image(adj_req.to_string())).unwrap();
+        assert_eq!(adj_res["ok"], true);
+        assert_eq!(adj_res["width"], 120);
+        assert_eq!(adj_res["height"], 80);
+        let adj_img = ImageReader::open(&adj_dst).unwrap().decode().unwrap().to_rgba8();
+        let px = adj_img.get_pixel(20, 20);
+        assert_eq!(px[0], px[1]);
+        assert_eq!(px[1], px[2]);
+
+        // 3. Frame with padding + rounded corners on transparent canvas
+        let frame_dst = dir.join("frame.png");
+        let frame_req = serde_json::json!({
+            "srcPath": src,
+            "dstPath": frame_dst,
+            "op": "frame",
+            "format": "png",
+            "padding": 10,
+            "borderRadius": 16,
+            "bgHex": "transparent"
+        });
+        let frame_res: serde_json::Value =
+            serde_json::from_str(&CurioNative::process_image(frame_req.to_string())).unwrap();
+        assert_eq!(frame_res["ok"], true);
+        assert_eq!(frame_res["width"], 140);
+        assert_eq!(frame_res["height"], 100);
+        let framed = ImageReader::open(&frame_dst).unwrap().decode().unwrap().to_rgba8();
+        // Outer corner in padding should be transparent, center should be opaque.
+        assert_eq!(framed.get_pixel(0, 0)[3], 0);
+        assert_eq!(framed.get_pixel(70, 50)[3], 255);
+
+        // 4. Single-axis resize infers height proportionally (120x80 -> width 60 => height 40)
+        let resize_dst = dir.join("resize.png");
+        let resize_req = serde_json::json!({
+            "srcPath": src,
+            "dstPath": resize_dst,
+            "op": "resize",
+            "format": "png",
+            "width": 60
+        });
+        let resize_res: serde_json::Value =
+            serde_json::from_str(&CurioNative::process_image(resize_req.to_string())).unwrap();
+        assert_eq!(resize_res["ok"], true);
+        assert_eq!(resize_res["width"], 60);
+        assert_eq!(resize_res["height"], 40);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_hex_rgba_handles_non_ascii_without_panic() {
+        assert_eq!(parse_hex_rgba("透明"), None);
+        assert_eq!(parse_hex_rgba("transparent"), Some([0, 0, 0, 0]));
+        assert_eq!(parse_hex_rgba("#ff8800"), Some([255, 136, 0, 255]));
     }
 }

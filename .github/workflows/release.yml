@@ -3,10 +3,8 @@ name: Release
 on:
   push:
     tags:
-      - "v*.*.0"
-      - "*.*.0"
-      - "v*.*.[1-9]"
-      - "*.*.[1-9]"
+      - "v*.*.*"
+      - "[0-9]*.*.*"
   workflow_dispatch:
     inputs:
       version:
@@ -123,18 +121,9 @@ jobs:
             exit 1
           fi
 
-          DMG_STAGE="dist/dmg-stage"
-          mkdir -p "$DMG_STAGE"
-          cp -R "$APP_PATH" "$DMG_STAGE/Curio.app"
-          ln -s /Applications "$DMG_STAGE/Applications"
-
           DMG_OUT="dist/releases/curio-${VERSION}-macos-arm64.dmg"
-          hdiutil create \
-            -volname "Curio" \
-            -srcfolder "$DMG_STAGE" \
-            -ov \
-            -format UDZO \
-            "$DMG_OUT"
+          brew install create-dmg || true
+          bash scripts/package-dmg.sh "$APP_PATH" "$DMG_OUT" "Curio"
 
           (cd dist/releases && shasum -a 256 "curio-${VERSION}-macos-arm64.dmg" > "curio-${VERSION}-macos-arm64.dmg.sha256")
           ls -lh dist/releases

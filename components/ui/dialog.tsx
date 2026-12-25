@@ -163,19 +163,17 @@ export function DialogFooter(props: BoxProps & { variant?: "default" | "bare" })
 }
 
 export function DialogTitle(props: BoxProps) {
-  const child = props.children;
   return (
     <Text class={cn("text-xl font-bold leading-none text-popover-foreground", props.class)}>
-      {typeof child === "string" || typeof child === "number" ? String(child) : child}
+      {typeof props.children === "string" || typeof props.children === "number" ? String(props.children) : props.children}
     </Text>
   );
 }
 
 export function DialogDescription(props: BoxProps) {
-  const child = props.children;
   return (
     <Text class={cn("text-sm text-muted-foreground", props.class)}>
-      {typeof child === "string" || typeof child === "number" ? String(child) : child}
+      {typeof props.children === "string" || typeof props.children === "number" ? String(props.children) : props.children}
     </Text>
   );
 }
@@ -185,14 +183,13 @@ export function DialogPanel(props: BoxProps) {
   effect(() => {
     ctx.mark("panel");
   });
-  const parts = ctx.parts();
   return (
     <Scroll class="min-h-0 flex-1">
       <View
         class={cn(
           "px-6",
-          parts.header ? "pt-1" : "pt-6",
-          parts.footerPlain ? "pb-1" : "pb-6",
+          ctx.parts().header ? "pt-1" : "pt-6",
+          ctx.parts().footerPlain ? "pb-1" : "pb-6",
           props.class,
         )}
       >

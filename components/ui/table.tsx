@@ -52,39 +52,36 @@ export function TableRow(props: BoxProps & { selected?: boolean }) {
 }
 
 export function TableHead(props: BoxProps) {
-  const child = props.children;
   return (
     <View class={cn("h-10 min-w-0 flex-1 justify-center px-2.5", props.class)}>
-      {typeof child === "string" || typeof child === "number" ? (
-        <Text class="text-left font-medium leading-none text-muted-foreground" style={{ numberOfLines: 1 }}>{String(child)}</Text>
+      {typeof props.children === "string" || typeof props.children === "number" ? (
+        <Text class="text-left font-medium leading-none text-muted-foreground" style={{ numberOfLines: 1 }}>{String(props.children)}</Text>
       ) : (
-        child
+        props.children
       )}
     </View>
   );
 }
 
 export function TableCell(props: BoxProps) {
-  const child = props.children;
   return (
     <View class={cn("min-w-0 flex-1 justify-center px-2.5 py-2.5", props.class)}>
-      {typeof child === "string" || typeof child === "number" ? (
-        <Text class="text-sm leading-none text-foreground" style={{ numberOfLines: 1 }}>{String(child)}</Text>
+      {typeof props.children === "string" || typeof props.children === "number" ? (
+        <Text class="text-sm leading-none text-foreground" style={{ numberOfLines: 1 }}>{String(props.children)}</Text>
       ) : (
-        child
+        props.children
       )}
     </View>
   );
 }
 
 export function TableCaption(props: BoxProps) {
-  const child = props.children;
   return (
     <View class={cn("mt-4 items-center", props.class)}>
-      {typeof child === "string" || typeof child === "number" ? (
-        <Text class="text-center text-sm text-muted-foreground">{String(child)}</Text>
+      {typeof props.children === "string" || typeof props.children === "number" ? (
+        <Text class="text-center text-sm text-muted-foreground">{String(props.children)}</Text>
       ) : (
-        child
+        props.children
       )}
     </View>
   );

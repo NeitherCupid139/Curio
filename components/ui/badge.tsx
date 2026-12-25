@@ -72,9 +72,8 @@ export interface BadgeProps {
 }
 
 export function Badge(props: BadgeProps) {
-  const variant = props.variant ?? "default";
-  const size = props.size ?? "default";
-  const child = props.children;
+  const variantOf = () => props.variant ?? "default";
+  const sizeOf = () => props.size ?? "default";
   const enter = enterStyle({ scaleFrom: MOTION_SCALE.badge, duration: MOTION.fill.value, easing: EASE_BEZIER.bounce });
   return (
     <View
@@ -84,17 +83,17 @@ export function Badge(props: BadgeProps) {
       class={cn(
         "relative inline-flex shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-full border border-transparent font-medium outline-none transition focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background disabled:pointer-events-none disabled:opacity-64",
         MOTION.quick.className,
-        SIZE_CLASS[size],
-        VARIANT_CLASS[variant],
-        props.onPress ? VARIANT_HOVER[variant] : "",
+        SIZE_CLASS[sizeOf()],
+        VARIANT_CLASS[variantOf()],
+        props.onPress ? VARIANT_HOVER[variantOf()] : "",
         props.onPress ? "active:scale-95" : "",
         props.class,
       )}
     >
-      {typeof child === "string" || typeof child === "number" ? (
-        <Text class={cn("font-medium", VARIANT_TEXT[variant], SIZE_TEXT[size])}>{String(child)}</Text>
+      {typeof props.children === "string" || typeof props.children === "number" ? (
+        <Text class={cn("font-medium", VARIANT_TEXT[variantOf()], SIZE_TEXT[sizeOf()])}>{String(props.children)}</Text>
       ) : (
-        child
+        props.children
       )}
     </View>
   );

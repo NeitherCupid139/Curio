@@ -2,9 +2,9 @@
 // [OUTPUT]: 导出 appVersion、checkForUpdates、installUpdate（纯 NSH/TS 实现，带 5 分钟缓存与 ETag 304）
 // [POS]: curio/native 的版本更新检查模块，直接查询 GitHub Releases API。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
-import { appInfo, openUrl } from "nsh";
+import { appInfo, openUrl, platform } from "nsh";
 
-const REPO = "curio-app/curio";
+const REPO = "NeitherCupid139/Curio";
 const CACHE_TTL_MS = 5 * 60 * 1000;
 
 let cachedEtag = "";
@@ -12,7 +12,7 @@ let cachedAt = 0;
 let cachedPayload = "";
 
 export function appVersion(): string {
-  return appInfo().version ?? "0.1.0";
+  return appInfo().version ?? "0.2.0";
 }
 
 function compareSemver(a: string, b: string): number {
@@ -49,11 +49,21 @@ export async function checkForUpdates(_ownerOrForce?: string | boolean, _repo?: 
       return cachedPayload;
     }
     if (!resp.ok) {
+      const releasesUrl = `https://github.com/${REPO}/releases`;
       return JSON.stringify({
         currentVersion: current,
         latestVersion: current,
         hasUpdate: false,
-        releaseUrl: `https://github.com/${REPO}/releases`,
+        releaseName: "",
+        releaseNotes: "",
+        publishedAt: "",
+        htmlUrl: releasesUrl,
+        releaseUrl: releasesUrl,
+        assetName: "",
+        assetUrl: "",
+        downloadUrl: "",
+        assetSize: 0,
+        repo: REPO,
         error: `HTTP ${resp.status}`,
       });
     }
@@ -61,31 +71,61 @@ export async function checkForUpdates(_ownerOrForce?: string | boolean, _repo?: 
     if (etag) cachedEtag = etag;
     const data = (await resp.json()) as {
       tag_name?: string;
+      name?: string;
       html_url?: string;
       body?: string;
-      assets?: Array<{ name?: string; browser_download_url?: string }>;
+      published_at?: string;
+      assets?: Array<{ name?: string; browser_download_url?: string; size?: number }>;
     };
     const latest = (data.tag_name ?? current).replace(/^v/, "");
     const hasUpdate = compareSemver(latest, current) > 0;
-    const macAsset = (data.assets ?? []).find((a) =>
-      /\.(dmg|zip)$/i.test(a.name ?? ""),
-    );
+    const os = platform.os;
+    const assets = data.assets ?? [];
+    const matchedAsset =
+      os === "windows"
+        ? assets.find((a) => /windows.*\.(zip|exe|msi)$/i.test(a.name ?? "")) ??
+          assets.find((a) => /\.(exe|msi|zip)$/i.test(a.name ?? ""))
+        : os === "macos"
+          ? assets.find((a) => /macos.*\.dmg$/i.test(a.name ?? "")) ??
+            assets.find((a) => /\.dmg$/i.test(a.name ?? ""))
+          : assets.find((a) => /\.(AppImage|tar\.gz|deb)$/i.test(a.name ?? ""));
+    const htmlUrl = data.html_url ?? `https://github.com/${REPO}/releases`;
+    const assetUrl = matchedAsset?.browser_download_url ?? htmlUrl;
+    const notes = (data.body ?? "").slice(0, 800);
     cachedPayload = JSON.stringify({
       currentVersion: current,
       latestVersion: latest,
       hasUpdate,
-      releaseUrl: data.html_url ?? `https://github.com/${REPO}/releases`,
-      downloadUrl: macAsset?.browser_download_url ?? data.html_url ?? "",
-      notes: (data.body ?? "").slice(0, 800),
+      releaseName: data.name ?? data.tag_name ?? "",
+      releaseNotes: notes,
+      notes,
+      publishedAt: data.published_at ?? "",
+      htmlUrl,
+      releaseUrl: htmlUrl,
+      assetName: matchedAsset?.name ?? "",
+      assetUrl,
+      downloadUrl: assetUrl,
+      assetSize: matchedAsset?.size ?? 0,
+      repo: REPO,
     });
     cachedAt = now;
     return cachedPayload;
   } catch (err) {
+    const releasesUrl = `https://github.com/${REPO}/releases`;
     return JSON.stringify({
       currentVersion: current,
       latestVersion: current,
       hasUpdate: false,
-      releaseUrl: `https://github.com/${REPO}/releases`,
+      releaseName: "",
+      releaseNotes: "",
+      publishedAt: "",
+      htmlUrl: releasesUrl,
+      releaseUrl: releasesUrl,
+      assetName: "",
+      assetUrl: "",
+      downloadUrl: "",
+      assetSize: 0,
+      repo: REPO,
       error: err instanceof Error ? err.message : String(err),
     });
   }

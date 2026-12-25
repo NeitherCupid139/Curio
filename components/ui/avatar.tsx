@@ -81,13 +81,12 @@ export function AvatarGroup(props: { class?: string; children?: JSX.Element }) {
 }
 
 export function AvatarGroupCount(props: { class?: string; children?: JSX.Element; size?: number }) {
-  const child = props.children;
   return (
     <Avatar
       size={props.size ?? 32}
       class={props.class}
       fallbackClass="text-muted-foreground"
-      fallback={typeof child === "string" || typeof child === "number" ? String(child) : undefined}
+      fallback={typeof props.children === "string" || typeof props.children === "number" ? String(props.children) : undefined}
     />
   );
 }

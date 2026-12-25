@@ -23,11 +23,10 @@ export function Field(props: BoxProps & { disabled?: boolean }) {
 }
 
 export function FieldLabel(props: BoxProps) {
-  const child = props.children;
   const disabled = FieldCtx().disabledOf();
   return (
     <Text class={cn("font-medium leading-4 text-foreground text-sm transition", MOTION.quick.className, disabled && "opacity-64", props.class)}>
-      {typeof child === "string" || typeof child === "number" ? String(child) : child}
+      {typeof props.children === "string" || typeof props.children === "number" ? String(props.children) : props.children}
     </Text>
   );
 }
@@ -37,17 +36,15 @@ export function FieldItem(props: BoxProps) {
 }
 
 export function FieldDescription(props: BoxProps) {
-  const child = props.children;
   return (
     <Text class={cn("text-xs text-muted-foreground", props.class)}>
-      {typeof child === "string" || typeof child === "number" ? String(child) : child}
+      {typeof props.children === "string" || typeof props.children === "number" ? String(props.children) : props.children}
     </Text>
   );
 }
 
 export function FieldError(props: BoxProps & { children?: JSX.Element }) {
-  const child = props.children;
-  if (child === undefined || child === null) return null;
+  if (props.children === undefined || props.children === null) return null;
   const enter = enterValues({ distance: MOTION_DISTANCE.micro, duration: MOTION.quick.value });
   const shake = shakeOn(() => Boolean(props.children), { immediate: true });
   return (
@@ -58,7 +55,7 @@ export function FieldError(props: BoxProps & { children?: JSX.Element }) {
       }}
       class={cn("text-xs text-destructive-foreground", props.class)}
     >
-      {typeof child === "string" || typeof child === "number" ? String(child) : child}
+      {typeof props.children === "string" || typeof props.children === "number" ? String(props.children) : props.children}
     </Text>
   );
 }

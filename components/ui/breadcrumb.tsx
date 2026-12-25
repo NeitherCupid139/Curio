@@ -25,7 +25,6 @@ export function BreadcrumbItem(props: BoxProps) {
 }
 
 export function BreadcrumbLink(props: BoxProps & { onPress?: () => void }) {
-  const child = props.children;
   const hovered = signal(false);
   return (
     <View
@@ -41,23 +40,22 @@ export function BreadcrumbLink(props: BoxProps & { onPress?: () => void }) {
       }}
       class={cn("cursor-pointer transition-colors hover:text-foreground", MOTION.quick.className, props.class)}
     >
-      {typeof child === "string" || typeof child === "number" ? (
-        <Text class={cn("text-sm text-muted-foreground transition-colors hover:text-foreground", MOTION.quick.className)}>{String(child)}</Text>
+      {typeof props.children === "string" || typeof props.children === "number" ? (
+        <Text class={cn("text-sm text-muted-foreground transition-colors hover:text-foreground", MOTION.quick.className)}>{String(props.children)}</Text>
       ) : (
-        child
+        props.children
       )}
     </View>
   );
 }
 
 export function BreadcrumbPage(props: BoxProps) {
-  const child = props.children;
   return (
     <View accessibilityState={{ selected: true }} class={cn(props.class)}>
-      {typeof child === "string" || typeof child === "number" ? (
-        <Text class="text-sm font-normal text-foreground">{String(child)}</Text>
+      {typeof props.children === "string" || typeof props.children === "number" ? (
+        <Text class="text-sm font-normal text-foreground">{String(props.children)}</Text>
       ) : (
-        child
+        props.children
       )}
     </View>
   );

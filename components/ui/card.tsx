@@ -103,37 +103,33 @@ export function CardFrameHeader(props: BoxProps) {
 }
 
 export function CardTitle(props: BoxProps) {
-  const child = props.children;
   return (
     <Text class={cn("font-semibold text-lg leading-none", props.class)}>
-      {typeof child === "string" || typeof child === "number" ? String(child) : child}
+      {typeof props.children === "string" || typeof props.children === "number" ? String(props.children) : props.children}
     </Text>
   );
 }
 
 export function CardFrameTitle(props: BoxProps) {
-  const child = props.children;
   return (
     <Text class={cn("self-center font-semibold text-sm", props.class)}>
-      {typeof child === "string" || typeof child === "number" ? String(child) : child}
+      {typeof props.children === "string" || typeof props.children === "number" ? String(props.children) : props.children}
     </Text>
   );
 }
 
 export function CardDescription(props: BoxProps) {
-  const child = props.children;
   return (
     <Text class={cn("text-sm text-muted-foreground", props.class)}>
-      {typeof child === "string" || typeof child === "number" ? String(child) : child}
+      {typeof props.children === "string" || typeof props.children === "number" ? String(props.children) : props.children}
     </Text>
   );
 }
 
 export function CardFrameDescription(props: BoxProps) {
-  const child = props.children;
   return (
     <Text class={cn("self-center text-sm text-muted-foreground", props.class)}>
-      {typeof child === "string" || typeof child === "number" ? String(child) : child}
+      {typeof props.children === "string" || typeof props.children === "number" ? String(props.children) : props.children}
     </Text>
   );
 }

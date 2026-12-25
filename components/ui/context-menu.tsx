@@ -89,7 +89,6 @@ export function ContextMenuSub(props: { trigger: JSX.Element; class?: string; ch
 
 export function ContextMenuSubTrigger(props: Omit<MenuItemProps, "onSelect">) {
   const destructive = () => (props.variant ?? "default") === "destructive";
-  const child = props.children;
   return (
     <View
       class={cn(
@@ -108,10 +107,10 @@ export function ContextMenuSubTrigger(props: Omit<MenuItemProps, "onSelect">) {
           style={{ opacity: 0.8, marginHorizontal: -2 }}
         />
       ) : null}
-      {typeof child === "string" || typeof child === "number" ? (
-        <Text class={cn("flex-1 text-sm", destructive() ? "text-destructive-foreground" : "text-foreground")}>{String(child)}</Text>
+      {typeof props.children === "string" || typeof props.children === "number" ? (
+        <Text class={cn("flex-1 text-sm", destructive() ? "text-destructive-foreground" : "text-foreground")}>{String(props.children)}</Text>
       ) : (
-        child
+        props.children
       )}
       <Icon name="chevron-right" size={14} color={token("muted-foreground")} />
     </View>

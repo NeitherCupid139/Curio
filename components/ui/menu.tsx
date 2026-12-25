@@ -60,7 +60,6 @@ export interface MenuItemProps {
 
 export function MenuItem(props: MenuItemProps) {
   const destructive = () => (props.variant ?? "default") === "destructive";
-  const child = props.children;
   return (
     <BaseMenuItem
       disabled={props.disabled}
@@ -83,17 +82,16 @@ export function MenuItem(props: MenuItemProps) {
           style={{ opacity: 0.8, marginHorizontal: -2 }}
         />
       ) : null}
-      {typeof child === "string" || typeof child === "number" ? (
-        <Text class={cn("flex-1 text-sm", destructive() ? "text-destructive-foreground" : "text-foreground")}>{String(child)}</Text>
+      {typeof props.children === "string" || typeof props.children === "number" ? (
+        <Text class={cn("flex-1 text-sm", destructive() ? "text-destructive-foreground" : "text-foreground")}>{String(props.children)}</Text>
       ) : (
-        child
+        props.children
       )}
     </BaseMenuItem>
   );
 }
 
 export function MenuCheckboxItem(props: MenuItemProps & { checked?: boolean }) {
-  const child = props.children;
   return (
     <BaseMenuItem
       disabled={props.disabled}
@@ -111,10 +109,10 @@ export function MenuCheckboxItem(props: MenuItemProps & { checked?: boolean }) {
       <View class="w-3 items-center justify-center">
         {props.checked ? <Icon name="check-bold" size={16} color={token("foreground")} /> : null}
       </View>
-      {typeof child === "string" || typeof child === "number" ? (
-        <Text class="flex-1 text-sm text-foreground">{String(child)}</Text>
+      {typeof props.children === "string" || typeof props.children === "number" ? (
+        <Text class="flex-1 text-sm text-foreground">{String(props.children)}</Text>
       ) : (
-        child
+        props.children
       )}
     </BaseMenuItem>
   );
@@ -142,7 +140,6 @@ export function MenuRadioGroup(props: {
 
 export function MenuRadioItem(props: { value: string; disabled?: boolean; class?: string; onSelect?: () => void; children?: JSX.Element }) {
   const selected = () => MenuRadioCtx().valueOf() === props.value;
-  const child = props.children;
   return (
     <BaseMenuItem
       disabled={props.disabled}
@@ -161,10 +158,10 @@ export function MenuRadioItem(props: { value: string; disabled?: boolean; class?
       <View class="w-3 items-center justify-center">
         {selected() ? <Icon name="check-bold" size={16} color={token("foreground")} /> : null}
       </View>
-      {typeof child === "string" || typeof child === "number" ? (
-        <Text class="flex-1 text-sm text-foreground">{String(child)}</Text>
+      {typeof props.children === "string" || typeof props.children === "number" ? (
+        <Text class="flex-1 text-sm text-foreground">{String(props.children)}</Text>
       ) : (
-        child
+        props.children
       )}
     </BaseMenuItem>
   );
@@ -175,13 +172,12 @@ export function MenuGroup(props: { class?: string; children?: JSX.Element }) {
 }
 
 export function MenuGroupLabel(props: { inset?: boolean; class?: string; children?: JSX.Element }) {
-  const child = props.children;
   return (
     <View class={cn("py-1.5", props.inset ? "pl-8 pr-2" : "px-2", props.class)}>
-      {typeof child === "string" || typeof child === "number" ? (
-        <Text class="text-xs font-medium text-muted-foreground">{String(child)}</Text>
+      {typeof props.children === "string" || typeof props.children === "number" ? (
+        <Text class="text-xs font-medium text-muted-foreground">{String(props.children)}</Text>
       ) : (
-        child
+        props.children
       )}
     </View>
   );
@@ -192,10 +188,9 @@ export function MenuSeparator(props: { class?: string }) {
 }
 
 export function MenuShortcut(props: { class?: string; children?: JSX.Element }) {
-  const child = props.children;
   return (
     <Text class={cn("ml-auto font-medium font-sans text-xs tracking-widest text-muted-foreground/72", props.class)}>
-      {typeof child === "string" || typeof child === "number" ? String(child) : ""}
+      {typeof props.children === "string" || typeof props.children === "number" ? String(props.children) : ""}
     </Text>
   );
 }
@@ -205,7 +200,7 @@ export function MenuSub(props: { trigger: JSX.Element; class?: string; children?
     <Submenu
       trigger={props.trigger}
     >
-      <View class="flex flex-col p-1">{props.children}</View>
+      <View class={cn("flex flex-col p-1", props.class)}>{props.children}</View>
     </Submenu>
   );
 }
