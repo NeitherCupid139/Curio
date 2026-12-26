@@ -10,6 +10,6 @@ directory:
   scripts/: 静态检查、内存/CPU 回归门禁（perf-gate.mjs）与发布脚本
 
 config:
-  nsh.json: 应用元数据（Curio / dev.curio.app / 0.1.0）、entry App.tsx、主题 cssVars 与 ext/curio-native 本地依赖
+  nsh.json: 应用元数据（Curio / dev.curio.app / 0.3.0）、entry App.tsx、主题 cssVars 与 ext/curio-native 本地依赖
   tsconfig.json: 继承 .nsh/tsconfig.json，覆盖 App.tsx、curio/ 与 components/ui/
   App.tsx: 默认入口，经 nsh mount() 同时挂载 CurioApp 与 DesktopShell
