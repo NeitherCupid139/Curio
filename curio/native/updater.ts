@@ -12,7 +12,7 @@ let cachedAt = 0;
 let cachedPayload = "";
 
 export function appVersion(): string {
-  return appInfo().version ?? "0.3.0";
+  return appInfo().version ?? "0.3.1";
 }
 
 function compareSemver(a: string, b: string): number {

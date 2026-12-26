@@ -21,7 +21,15 @@ struct DrawingCacheKey {
 }
 
 static REST_DRAWING_CACHE: OnceLock<Mutex<HashMap<DrawingCacheKey, Drawing>>> = OnceLock::new();
-const REST_CACHE_MAX_ENTRIES: usize = 256;
+const REST_CACHE_MAX_ENTRIES: usize = 96;
+
+pub fn clear_drawing_cache() {
+    if let Some(cache) = REST_DRAWING_CACHE.get() {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.clear();
+        guard.shrink_to_fit();
+    }
+}
 
 const VIEW_BOX: f32 = 31.0;
 const SHADOW_PAD: f32 = 2.5;

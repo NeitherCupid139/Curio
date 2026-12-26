@@ -1,6 +1,6 @@
 [package]
 name = "curio-native"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 publish = false
 
@@ -23,5 +23,5 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 block2 = "0.6"
 dispatch2 = "0.3"
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSColor", "NSEvent", "NSResponder", "NSWindow", "block2"] }
-objc2-foundation = { version = "0.3", features = ["NSArray", "NSObject"] }
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSColor", "NSEvent", "NSPasteboard", "NSResponder", "NSWindow", "block2"] }
+objc2-foundation = { version = "0.3", features = ["NSArray", "NSObject", "NSString"] }

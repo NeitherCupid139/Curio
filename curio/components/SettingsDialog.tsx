@@ -64,9 +64,9 @@ export function SettingsDialog(props: {
   const searchQuery = signal("");
   const localCfg = signal<VLMConfig>(DEFAULT_VLM_CONFIG);
   const aiTestStatus = signal<"idle" | "ok" | "error">("idle");
-  let initVer = "0.3.0";
+  let initVer = "0.3.1";
   try {
-    initVer = appVersion() || "0.3.0";
+    initVer = appVersion() || "0.3.1";
   } catch {}
   const currentVer = signal(initVer);
   const checkingUpdate = signal(false);

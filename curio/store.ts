@@ -37,6 +37,8 @@ import {
   upsertLibraryItems,
   waitLibraryVersion,
 } from "./native";
+import type { DroppedPayload } from "./native/window-state";
+import { CurioNative } from "curio-native";
 import { toastManager } from "../components/ui/toast";
 import { createSeedLibraryState, DEFAULT_BACKUP_CONFIG, DEFAULT_VLM_CONFIG } from "./seedData";
 import { DEFAULT_FOLDER_COLORS, DEFAULT_FOLDER_ICON } from "./folderPresets";
@@ -1789,21 +1791,98 @@ export function createCurioStore() {
     return fresh.length;
   };
 
-  const importDroppedUris = async (uris: string[]): Promise<number> => {
-    if (!uris || uris.length === 0) return 0;
+  const fileToDataUri = async (file: File): Promise<string | null> => {
     try {
-      const raw = await importFromPaths(JSON.stringify(uris), vlmConfig().importCopyFiles);
-      const list = JSON.parse(raw || "[]") as ReferenceItem[];
-      if (list.length === 0) {
-        toastManager.add({ title: t("toast.noSupportedImage"), type: "info" });
-        return 0;
+      const buf = new Uint8Array(await file.arrayBuffer());
+      if (buf.byteLength === 0) return null;
+      const chunks: string[] = [];
+      const STEP = 0x8000;
+      for (let i = 0; i < buf.length; i += STEP) {
+        chunks.push(String.fromCharCode(...buf.subarray(i, i + STEP)));
       }
-      return await ingestImportedItems(list);
-    } catch (err) {
-      const msg = String(err instanceof Error ? err.message : err);
-      toastManager.add({ title: t("toast.dropFailed"), description: msg, type: "error" });
+      const mime = file.type || "image/png";
+      return `data:${mime};base64,${btoa(chunks.join(""))}`;
+    } catch {
+      return null;
+    }
+  };
+
+  const importDroppedPayload = async (payload: DroppedPayload): Promise<number> => {
+    const uris = (payload.uris ?? []).filter((u) => Boolean(u && u.trim()));
+    const links = (payload.links ?? []).filter((u) => /^https?:\/\//i.test(u.trim()));
+    const files = (payload.files ?? []).filter((f) => f.status === "read" && f.file != null);
+
+    if (uris.length === 0 && links.length === 0 && files.length === 0) return 0;
+
+    const collected: ReferenceItem[] = [];
+    let lastError = "";
+
+    // 1. Local file URIs / directories (Finder, Desktop, etc.)
+    if (uris.length > 0) {
+      try {
+        const raw = await importFromPaths(JSON.stringify(uris), vlmConfig().importCopyFiles);
+        const list = JSON.parse(raw || "[]") as ReferenceItem[];
+        collected.push(...list);
+      } catch (err) {
+        lastError = String(err instanceof Error ? err.message : err);
+      }
+    }
+
+    // 2. Web image / media links dragged directly from browsers (Chrome/Safari/Arc/Figma)
+    if (links.length > 0) {
+      const seenLinks = new Set<string>();
+      for (const link of links) {
+        const clean = link.trim();
+        if (!clean || seenLinks.has(clean)) continue;
+        seenLinks.add(clean);
+        try {
+          const raw = await importFromURL(clean);
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed)) collected.push(...(parsed as ReferenceItem[]));
+            else if (parsed && typeof parsed === "object") collected.push(parsed as ReferenceItem);
+          }
+        } catch (err) {
+          lastError = String(err instanceof Error ? err.message : err);
+        }
+      }
+    }
+
+    // 3. Inline File blobs (in-memory drags where no local URI or web URL was attached)
+    if (collected.length === 0 && files.length > 0) {
+      for (const entry of files) {
+        if (!entry.file) continue;
+        const dataUri = await fileToDataUri(entry.file);
+        if (!dataUri) continue;
+        try {
+          const raw = await importDataURI(dataUri, entry.name || "dropped.png");
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed)) collected.push(...(parsed as ReferenceItem[]));
+            else if (parsed && typeof parsed === "object") collected.push(parsed as ReferenceItem);
+          }
+        } catch (err) {
+          lastError = String(err instanceof Error ? err.message : err);
+        }
+      }
+    }
+
+    if (collected.length === 0) {
+      if (lastError) {
+        toastManager.add({ title: t("toast.dropFailed"), description: lastError, type: "error" });
+      } else {
+        toastManager.add({ title: t("toast.noSupportedImage"), type: "info" });
+      }
       return 0;
     }
+
+    const added = await ingestImportedItems(collected);
+    CurioNative.trimMemory();
+    return added;
+  };
+
+  const importDroppedUris = async (uris: string[]): Promise<number> => {
+    return importDroppedPayload({ uris });
   };
 
   const importLocalFiles = async (): Promise<number> => {
@@ -2292,6 +2371,7 @@ export function createCurioStore() {
     restoreReviewSnapshot,
     acceptAllPendingInLibrary,
     importDroppedUris,
+    importDroppedPayload,
     importLocalFiles,
     importLocalFolder,
     importFromClipboard,

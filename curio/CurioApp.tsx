@@ -1,12 +1,12 @@
 // [INPUT]: 依赖 nsgo 的 effect/keymap/signal/Text/View、nsgo/base 的 ResizablePanelGroup/ResizablePanel、nsgo/desktop 的 titleBar、curio/theme 的 ThemeScope、components/ui 的 CommandPalette/Icon/ToastProvider、./store、./theme 与 ./components 全家桶
-// [OUTPUT]: 导出 CurioApp（Curio 参考素材库主工作台：默认隐藏右栏的极简岛屿壳层、画布原地共享元素放大舞台与完整快捷键，含 ⌘O 导入与 ⌘, 设置；灵动岛由独立常驻 Go Panel 承载）
+// [OUTPUT]: 导出 CurioApp（Curio 参考素材库主工作台：默认隐藏右栏的极简岛屿壳层、画布原地共享元素放大舞台与完整快捷键，含 ⌘O 导入与 ⌘, 设置）
 // [POS]: curio/ 的顶层页面入口，由根 App.tsx 默认挂载。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 import { effect, Keyboard, keymap, signal, Text, View, type Bounds, type InputRef } from "nsh";
 import { ResizablePanel, ResizablePanelGroup } from "nsh/base";
 import { titleBar } from "nsh/desktop";
 import { ThemeScope } from "./native/theme-scope";
-import { publishRecentThumbUris, registerAppMenuActions } from "./native/window-state";
+import { registerAppMenuActions } from "./native/window-state";
 import { CommandPalette, type CommandEntryItem } from "../components/ui/command";
 import { Icon } from "../components/ui/icon";
 import { dismissInputFocus } from "../components/ui/input";
@@ -50,20 +50,10 @@ export function CurioApp() {
     openQuickJump: () => store.jumpPaletteOpen.set(true),
     toggleSidebar: () => store.sidebarOpen.set(!store.sidebarOpen()),
     importDroppedUris: (uris) => store.importDroppedUris(uris),
+    importDroppedPayload: (payload) => store.importDroppedPayload(payload),
     importFromClipboard: () => store.importFromClipboard(),
     captureScreenRegion: () => store.captureScreenRegion(),
     importLocalFiles: () => store.importLocalFiles(),
-  });
-
-  // 实时把最近 3 张素材缩略图同步给灵动岛扇形预览（优先 240px 小档 + O(1) 短路扫描 + 去重发布）
-  effect(() => {
-    const all = store.items();
-    const uris: string[] = [];
-    for (let i = 0; i < all.length && uris.length < 3; i++) {
-      const u = all[i].thumbSmallUri || all[i].thumbUri || all[i].previewUri;
-      if (u) uris.push(u);
-    }
-    publishRecentThumbUris(uris);
   });
   const inspectorVisible = () => store.inspectorOpen();
 
@@ -253,7 +243,7 @@ export function CurioApp() {
           onFileDragLeave={() => windowDragActive.set(false)}
           onFileDrop={(e) => {
             windowDragActive.set(false);
-            void store.importDroppedUris(e.uris);
+            void store.importDroppedPayload({ uris: e.uris, links: e.links, files: e.files });
           }}
           style={{
             width: "100%",

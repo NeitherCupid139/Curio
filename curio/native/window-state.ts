@@ -1,10 +1,24 @@
-// [INPUT]: 依赖 nsh 的 signal、nsh/desktop 的 Window 与 curio-native 的 CurioNative（dismissOrphanHostWindows / setDockVisible）
-// [OUTPUT]: 导出 mainWindowHidden、dismissOrphanHostWindows、hideMainWindow、focusMainWindow 与 isMainWindowInBackground（主窗口关闭隐藏时退出 Dock 仅驻留菜单栏，重开时恢复 Dock 并激活前台）
-// [POS]: curio/native 的主窗口显示/隐藏、Dock 显隐切换、隐式宿主空窗清理与前后台状态控制器，供 App.tsx 与 desktop-shell.tsx 共享。
+// [INPUT]: 依赖 nsh 的 signal、nsh/desktop 的 Window 与 curio-native 的 CurioNative（dismissOrphanHostWindows / setDockVisible / trimMemory）
+// [OUTPUT]: 导出 DroppedPayload、mainWindowHidden、dismissOrphanHostWindows、hideMainWindow、focusMainWindow、isMainWindowInBackground 与桌面壳层动作桥接
+// [POS]: curio/native 的主窗口显示/隐藏、Dock 显隐切换、后台内存回收、隐式宿主空窗清理与拖拽入库动作控制器，供 App.tsx 与 desktop-shell.tsx 共享。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 import { signal } from "nsh";
 import { Window } from "nsh/desktop";
 import { CurioNative } from "curio-native";
+
+export interface DroppedFileEntry {
+  file: File | null;
+  name: string;
+  type: string;
+  size: number;
+  status: "read" | "tooLarge";
+}
+
+export interface DroppedPayload {
+  uris?: string[];
+  links?: string[];
+  files?: DroppedFileEntry[];
+}
 
 export const mainWindowHidden = signal(false);
 
@@ -26,11 +40,12 @@ export function hideMainWindow(): void {
   mainWindowHidden.set(true);
   Window.get("main")?.hide();
   scheduleOrphanSweep();
-  // Wait one beat for AppKit orderOut to settle, then switch to Accessory so Curio
-  // disappears from the Dock while staying alive in the menu bar tray & notch island.
+  // Wait one beat for AppKit orderOut to settle, then switch to Accessory and trim caches
+  // so Curio stays ultra-lightweight in the menu bar & drag drop capsule mode.
   setTimeout(() => {
     if (mainWindowHidden()) {
       CurioNative.setDockVisible(false);
+      CurioNative.trimMemory();
     }
   }, 60);
 }
@@ -67,6 +82,7 @@ export interface AppMenuActions {
   openQuickJump: () => void;
   toggleSidebar: () => void;
   importDroppedUris: (uris: string[]) => Promise<number>;
+  importDroppedPayload: (payload: DroppedPayload) => Promise<number>;
   importFromClipboard: () => Promise<number>;
   captureScreenRegion: () => Promise<number>;
   importLocalFiles: () => Promise<number>;
@@ -74,20 +90,17 @@ export interface AppMenuActions {
 
 let appMenuActions: AppMenuActions | null = null;
 export const pendingUpdateCheck = signal(0);
-export const recentThumbUris = signal<string[]>([]);
 
 export function registerAppMenuActions(actions: AppMenuActions): void {
   appMenuActions = actions;
 }
 
-export function publishRecentThumbUris(uris: string[]): void {
-  const prev = recentThumbUris();
-  if (prev.length === uris.length && prev.every((v, i) => v === uris[i])) return;
-  recentThumbUris.set(uris);
-}
-
 export async function runStoreDropImport(uris: string[]): Promise<number> {
   return (await appMenuActions?.importDroppedUris(uris)) ?? 0;
+}
+
+export async function runStoreDropPayload(payload: DroppedPayload): Promise<number> {
+  return (await appMenuActions?.importDroppedPayload(payload)) ?? 0;
 }
 
 export async function runStoreClipboardImport(): Promise<number> {

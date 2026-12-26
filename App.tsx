@@ -1,5 +1,5 @@
 // [INPUT]: 依赖 ./curio/CurioApp、./curio/native/desktop-shell、./curio/native/window-state、nsh 的 mount/platform 与 nsh/desktop 的 Window
-// [OUTPUT]: 挂载 Curio 默认应用（主窗口 1440×900 隐藏标题栏保留红绿灯、关窗原生隐藏保活重开零空白 + 菜单栏托盘与透明刘海灵动岛）
+// [OUTPUT]: 挂载 Curio 默认应用（主窗口 1440×900 隐藏标题栏保留红绿灯、关窗原生隐藏保活重开零空白 + 菜单栏托盘与顶部拖拽胶囊）
 // [POS]: NSH 应用入口（window model v2）。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 import { mount, platform } from "nsh";

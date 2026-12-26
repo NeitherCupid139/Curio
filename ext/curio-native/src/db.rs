@@ -60,7 +60,8 @@ fn open_connection(root_dir: &Path) -> Result<Connection, String> {
         PRAGMA journal_mode = WAL;
         PRAGMA synchronous = NORMAL;
         PRAGMA temp_store = MEMORY;
-        PRAGMA mmap_size = 33554432;
+        PRAGMA mmap_size = 4194304;
+        PRAGMA cache_size = -2000;
         PRAGMA foreign_keys = OFF;
         ",
     )

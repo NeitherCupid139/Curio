@@ -9,7 +9,7 @@ use std::fs::{self, File};
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -133,74 +133,106 @@ impl AsyncEventCell {
 }
 
 static LIBRARY_EVENTS: AsyncEventCell = AsyncEventCell::new(1);
-static NOTCH_EVENTS: AsyncEventCell = AsyncEventCell::new(0);
+static DRAG_CAPSULE_EVENTS: AsyncEventCell = AsyncEventCell::new(0);
 
 #[cfg(target_os = "macos")]
-#[derive(Copy, Clone)]
-struct NotchSensorRect {
-    active: bool,
-    min_x: f64,
-    max_x: f64,
-    min_y: f64,
-    max_y: f64,
+static DRAG_WATCHER_ACTIVE: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "macos")]
+static DRAG_CAPSULE_SHOWN: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "macos")]
+static LAST_DRAG_CHANGE_COUNT: AtomicIsize = AtomicIsize::new(isize::MIN);
+#[cfg(target_os = "macos")]
+static DRAG_EVAL_EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+#[cfg(target_os = "macos")]
+static DRAG_LAST_EVAL_MS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(target_os = "macos")]
+fn release_memory_pressure_macos() {
+    unsafe extern "C" {
+        fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+    }
+    unsafe {
+        let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn release_memory_pressure_macos() {}
+
+#[cfg(target_os = "macos")]
+fn drag_pasteboard_has_supported_payload(pb: &objc2_app_kit::NSPasteboard) -> bool {
+    let Some(types) = pb.types() else {
+        return false;
+    };
+    for ty in types.iter() {
+        let s = ty.to_string();
+        if s == "public.file-url"
+            || s == "NSFilenamesPboardType"
+            || s == "public.image"
+            || s == "public.png"
+            || s == "public.jpeg"
+            || s == "public.tiff"
+            || s == "public.webp"
+            || s == "public.heic"
+            || s == "public.url"
+            || s == "Apple URL pasteboard type"
+            || s == "com.apple.pasteboard.promised-file-url"
+            || s == "com.apple.pasteboard.promised-file-content-type"
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(target_os = "macos")]
-static NOTCH_RECT: Mutex<NotchSensorRect> = Mutex::new(NotchSensorRect {
-    active: false,
-    min_x: 0.0,
-    max_x: 0.0,
-    min_y: 0.0,
-    max_y: 0.0,
-});
+fn sync_drag_pasteboard_baseline_macos() {
+    use objc2_app_kit::{NSPasteboard, NSPasteboardNameDrag};
+    let pb = unsafe { NSPasteboard::pasteboardWithName(NSPasteboardNameDrag) };
+    LAST_DRAG_CHANGE_COUNT.store(pb.changeCount(), Ordering::Relaxed);
+}
 
 #[cfg(target_os = "macos")]
-static NOTCH_EVAL_EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
-#[cfg(target_os = "macos")]
-static NOTCH_LAST_EVAL_MS: AtomicU64 = AtomicU64::new(0);
+fn eval_drag_capsule_macos(is_mouse_up: bool) {
+    use objc2_app_kit::{NSEvent, NSPasteboard, NSPasteboardNameDrag};
 
-#[cfg(target_os = "macos")]
-fn eval_notch_cursor_macos() {
-    let rect = *NOTCH_RECT.lock().unwrap_or_else(|e| e.into_inner());
-    if !rect.active {
+    if !DRAG_WATCHER_ACTIVE.load(Ordering::Relaxed) {
         return;
     }
-    // Coalesce 60–120Hz global mouse-move bursts to <=30Hz so background cursor motion
-    // does not spam CoreGraphics IPC (`CGEventCreate`) on the main thread.
-    let now_ms = NOTCH_EVAL_EPOCH
+
+    let left_down = !is_mouse_up && (NSEvent::pressedMouseButtons() & 1) != 0;
+    if !left_down {
+        if DRAG_CAPSULE_SHOWN.swap(false, Ordering::SeqCst) {
+            let pb = unsafe { NSPasteboard::pasteboardWithName(NSPasteboardNameDrag) };
+            LAST_DRAG_CHANGE_COUNT.store(pb.changeCount(), Ordering::Relaxed);
+            DRAG_CAPSULE_EVENTS.notify_if_changed(0);
+        }
+        return;
+    }
+
+    // Coalesce rapid LeftMouseDragged callbacks to <=25Hz while probing pasteboard changeCount.
+    let now_ms = DRAG_EVAL_EPOCH
         .get_or_init(std::time::Instant::now)
         .elapsed()
         .as_millis() as u64;
-    let prev_ms = NOTCH_LAST_EVAL_MS.load(Ordering::Relaxed);
-    if now_ms.saturating_sub(prev_ms) < 32 {
+    let prev_ms = DRAG_LAST_EVAL_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(prev_ms) < 40 {
         return;
     }
-    NOTCH_LAST_EVAL_MS.store(now_ms, Ordering::Relaxed);
-    #[repr(C)]
-    #[derive(Copy, Clone)]
-    struct CGPoint {
-        x: f64,
-        y: f64,
+    DRAG_LAST_EVAL_MS.store(now_ms, Ordering::Relaxed);
+
+    let pb = unsafe { NSPasteboard::pasteboardWithName(NSPasteboardNameDrag) };
+    let cc = pb.changeCount();
+    let prev_cc = LAST_DRAG_CHANGE_COUNT.load(Ordering::Relaxed);
+    if cc == prev_cc {
+        return;
     }
-    #[link(name = "CoreGraphics", kind = "framework")]
-    unsafe extern "C" {
-        fn CGEventCreate(source: *const std::ffi::c_void) -> *const std::ffi::c_void;
-        fn CGEventGetLocation(event: *const std::ffi::c_void) -> CGPoint;
+    LAST_DRAG_CHANGE_COUNT.store(cc, Ordering::Relaxed);
+
+    if drag_pasteboard_has_supported_payload(&pb) {
+        DRAG_CAPSULE_SHOWN.store(true, Ordering::SeqCst);
+        DRAG_CAPSULE_EVENTS.notify_value(1);
     }
-    #[link(name = "CoreFoundation", kind = "framework")]
-    unsafe extern "C" {
-        fn CFRelease(cf: *const std::ffi::c_void);
-    }
-    let inside = unsafe {
-        let ev = CGEventCreate(std::ptr::null());
-        if ev.is_null() {
-            return;
-        }
-        let pt = CGEventGetLocation(ev);
-        CFRelease(ev);
-        pt.x >= rect.min_x && pt.x <= rect.max_x && pt.y >= rect.min_y && pt.y <= rect.max_y
-    };
-    NOTCH_EVENTS.notify_if_changed(if inside { 1 } else { 0 });
 }
 
 fn bump_library_version() {
@@ -703,6 +735,8 @@ impl CurioNative {
                 (w, h, extract_palette(&img, 6))
             })
             .unwrap_or((0, 0, Vec::new()));
+
+        release_memory_pressure_macos();
 
         serde_json::to_string(&ImageMeta {
             width,
@@ -1519,7 +1553,7 @@ impl CurioNative {
                     if !is_nsh_window {
                         continue;
                     }
-                    // Declared `<Window id="main">` has `Titled`; `curio-notch` is `NshPanel`
+                    // Declared `<Window id="main">` has `Titled`; `curio-drop-capsule` is `NshPanel`
                     // at screenSaver level. Only NSH's invisible host root window is an
                     // `NshWindow` with `Borderless` styleMask at normal level (0).
                     if win.styleMask() == NSWindowStyleMask::Borderless && win.level() == 0 {
@@ -1622,24 +1656,52 @@ impl CurioNative {
         }
     }
 
-    /// Configures macOS OS-event-driven global/local mouse monitors for the notch island sensor.
-    /// Zero polling & 0.00% idle CPU: monitors are removed when `active == false` and only wake
-    /// `wait_notch_state` when the cursor actually enters or leaves `[min_x..=max_x, min_y..=max_y]`.
-    pub fn set_notch_sensor(active: bool, min_x: f64, max_x: f64, min_y: f64, max_y: f64) {
+    /// Releases Rust-side caches (Kubai icon drawings, 3D model cache) and asks macOS libmalloc
+    /// to return unused physical pages back to the OS kernel.
+    pub fn trim_memory() {
+        kubai::clear_drawing_cache();
+        model_viewer::clear_model_cache();
+        release_memory_pressure_macos();
+    }
+
+    /// Returns whether the primary (left) mouse button is currently held down on macOS.
+    /// Used only while the drag drop capsule is visible to detect drag session completion;
+    /// if released, also resets the internal drag-shown latch so subsequent drags always trigger.
+    pub fn is_left_mouse_down() -> bool {
         #[cfg(target_os = "macos")]
         {
-            {
-                let mut cfg = NOTCH_RECT.lock().unwrap_or_else(|e| e.into_inner());
-                *cfg = NotchSensorRect {
-                    active,
-                    min_x,
-                    max_x,
-                    min_y,
-                    max_y,
-                };
+            use objc2_app_kit::NSEvent;
+            let down = (NSEvent::pressedMouseButtons() & 1) != 0;
+            if !down && DRAG_CAPSULE_SHOWN.swap(false, Ordering::SeqCst) {
+                sync_drag_pasteboard_baseline_macos();
             }
+            down
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    /// Resets the drag-shown latch and syncs pasteboard baseline after a drop completes or cancels.
+    pub fn reset_drag_capsule_state() {
+        #[cfg(target_os = "macos")]
+        {
+            DRAG_CAPSULE_SHOWN.store(false, Ordering::SeqCst);
+            sync_drag_pasteboard_baseline_macos();
+        }
+    }
+
+    /// Configures macOS OS-event-driven global/local drag monitors (`LeftMouseDragged` + `LeftMouseUp` only).
+    /// Zero `MouseMoved` overhead, zero polling, 0.00% idle CPU: wakes `wait_drag_capsule_state` only
+    /// when `NSPasteboardNameDrag` starts carrying a supported image/file/URL drag payload.
+    pub fn set_drag_capsule_watcher(active: bool) {
+        #[cfg(target_os = "macos")]
+        {
+            DRAG_WATCHER_ACTIVE.store(active, Ordering::SeqCst);
             if !active {
-                NOTCH_EVENTS.notify_value(0);
+                DRAG_CAPSULE_SHOWN.store(false, Ordering::SeqCst);
+                DRAG_CAPSULE_EVENTS.notify_value(0);
             }
 
             fn apply_monitors_on_main(_mtm: objc2::MainThreadMarker, active: bool) {
@@ -1647,7 +1709,7 @@ impl CurioNative {
                 use std::ptr::NonNull;
                 use objc2::rc::Retained;
                 use objc2::runtime::AnyObject;
-                use objc2_app_kit::{NSEvent, NSEventMask};
+                use objc2_app_kit::{NSEvent, NSEventMask, NSEventType};
 
                 thread_local! {
                     static MONITORS: RefCell<Vec<Retained<AnyObject>>> = const { RefCell::new(Vec::new()) };
@@ -1664,13 +1726,11 @@ impl CurioNative {
                     if !list.is_empty() {
                         return;
                     }
-                    let mask = NSEventMask::MouseMoved
-                        | NSEventMask::LeftMouseDragged
-                        | NSEventMask::RightMouseDragged
-                        | NSEventMask::OtherMouseDragged
-                        | NSEventMask::LeftMouseUp;
-                    let global_block = block2::RcBlock::new(|_ev: NonNull<NSEvent>| {
-                        eval_notch_cursor_macos();
+                    sync_drag_pasteboard_baseline_macos();
+                    let mask = NSEventMask::LeftMouseDragged | NSEventMask::LeftMouseUp;
+                    let global_block = block2::RcBlock::new(|ev: NonNull<NSEvent>| {
+                        let is_up = unsafe { ev.as_ref().r#type() == NSEventType::LeftMouseUp };
+                        eval_drag_capsule_macos(is_up);
                     });
                     if let Some(mon) =
                         NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &global_block)
@@ -1678,7 +1738,8 @@ impl CurioNative {
                         list.push(mon);
                     }
                     let local_block = block2::RcBlock::new(|ev: NonNull<NSEvent>| -> *mut NSEvent {
-                        eval_notch_cursor_macos();
+                        let is_up = unsafe { ev.as_ref().r#type() == NSEventType::LeftMouseUp };
+                        eval_drag_capsule_macos(is_up);
                         ev.as_ptr()
                     });
                     if let Some(mon) = unsafe {
@@ -1701,14 +1762,14 @@ impl CurioNative {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (active, min_x, max_x, min_y, max_y);
+            let _ = active;
         }
     }
 
-    /// Suspends with zero CPU until the notch hover state transitions beyond `since_seq`.
-    /// Returns `(seq << 1) | (inside ? 1 : 0)`.
-    pub async fn wait_notch_state(since_seq: u64) -> u64 {
-        NOTCH_EVENTS.wait_seq_packed(since_seq).await
+    /// Suspends with zero CPU until the drag capsule state transitions beyond `since_seq`.
+    /// Returns `(seq << 1) | (active ? 1 : 0)`.
+    pub async fn wait_drag_capsule_state(since_seq: u64) -> u64 {
+        DRAG_CAPSULE_EVENTS.wait_seq_packed(since_seq).await
     }
 
     /// Monotonic version counter bumped on local atomic saves and external `library.json` changes.
