@@ -133,10 +133,14 @@ export interface CommandPaletteProps extends CommandProps {
 
 export function CommandPalette(props: CommandPaletteProps) {
   const internalQuery = signal("");
+  const mounted = signal(props.open);
   const scaleStyle = popupScale(() => props.open);
 
-  // 关闭面板时清空残留查询词，保证下次打开立即可见全部候选项
+  // 关闭面板时清空残留查询词，打开时按需挂载子树、关闭动效结束后释放
   effect(() => {
+    if (props.open && !mounted()) {
+      mounted.set(true);
+    }
     if (!props.open && internalQuery() !== "") {
       internalQuery.set("");
       props.onQueryChange?.("");
@@ -155,29 +159,34 @@ export function CommandPalette(props: CommandPaletteProps) {
       open={props.open}
       style={scaleStyle}
       onOpenChange={(e) => props.onOpenChange(e.open)}
+      onClose={() => {
+        if (!props.open) mounted.set(false);
+      }}
       animation="fade"
       class="relative m-auto flex max-h-[420px] min-h-0 w-full min-w-0 max-w-xl flex-col overflow-hidden rounded-2xl border border-border bg-popover text-popover-foreground shadow-[0_10px_15px_-3px_rgba(0,0,0,0.05),0_4px_6px_-4px_rgba(0,0,0,0.05),0_1px_0_0_rgba(0,0,0,0.04)_inset] outline-none dark:shadow-[0_10px_15px_-3px_rgba(0,0,0,0.05),0_4px_6px_-4px_rgba(0,0,0,0.05),0_1px_0_0_rgba(255,255,255,0.06)_inset]"
       backdropClass="bg-black/32"
       accessibilityLabel="命令面板"
     >
-      <Command
-        items={props.items}
-        query={props.query ?? internalQuery()}
-        placeholder={props.placeholder}
-        loading={props.loading}
-        autoFocus={props.autoFocus ?? true}
-        class={props.class}
-        testID={props.testID}
-        footer={props.footer}
-        onQueryChange={(q) => {
-          internalQuery.set(q);
-          props.onQueryChange?.(q);
-        }}
-        onSelect={(id) => {
-          props.onSelect?.(id);
-          props.onOpenChange(false);
-        }}
-      />
+      {mounted() ? (
+        <Command
+          items={props.items}
+          query={props.query ?? internalQuery()}
+          placeholder={props.placeholder}
+          loading={props.loading}
+          autoFocus={props.autoFocus ?? true}
+          class={props.class}
+          testID={props.testID}
+          footer={props.footer}
+          onQueryChange={(q) => {
+            internalQuery.set(q);
+            props.onQueryChange?.(q);
+          }}
+          onSelect={(id) => {
+            props.onSelect?.(id);
+            props.onOpenChange(false);
+          }}
+        />
+      ) : null}
     </BaseDialog>
   );
 }

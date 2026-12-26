@@ -88,11 +88,20 @@ export function DialogPopup(props: {
   children?: JSX.Element;
 }) {
   const ctx = DialogCtx();
+  const mounted = signal(ctx.openOf());
+  effect(() => {
+    if (ctx.openOf() && !mounted()) {
+      mounted.set(true);
+    }
+  });
   return (
     <BaseDialog
       open={ctx.openOf()}
       onOpenChange={(e) => {
         if (!e.open) ctx.close();
+      }}
+      onClose={() => {
+        if (!ctx.openOf()) mounted.set(false);
       }}
       testID={props.testID}
       animation="fade"
@@ -103,20 +112,24 @@ export function DialogPopup(props: {
       backdropClass="bg-black/32"
       accessibilityLabel="对话框"
     >
-      <View class="flex min-h-0 flex-1 flex-col" onPressDown={dismissInputFocus}>
-        {props.children}
-      </View>
-      {props.showCloseButton ?? true ? (
-        <View class="absolute right-2 top-2">
-          <Button
-            size="icon"
-            variant="ghost"
-            accessibilityLabel="关闭"
-            onPress={() => ctx.close()}
-          >
-            <Icon name="x" size={16} color={token("foreground")} />
-          </Button>
-        </View>
+      {mounted() ? (
+        <>
+          <View class="flex min-h-0 flex-1 flex-col" onPressDown={dismissInputFocus}>
+            {props.children}
+          </View>
+          {props.showCloseButton ?? true ? (
+            <View class="absolute right-2 top-2">
+              <Button
+                size="icon"
+                variant="ghost"
+                accessibilityLabel="关闭"
+                onPress={() => ctx.close()}
+              >
+                <Icon name="x" size={16} color={token("foreground")} />
+              </Button>
+            </View>
+          ) : null}
+        </>
       ) : null}
     </BaseDialog>
   );

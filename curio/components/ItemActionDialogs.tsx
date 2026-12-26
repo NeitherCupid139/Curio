@@ -41,7 +41,7 @@ export function ItemActionDialogs(props: { store: CurioStore }) {
   const target = () => {
     const req = active();
     if (!req) return null;
-    return store.items().find((i) => i.id === req.itemId) ?? null;
+    return store.itemsById().get(req.itemId) ?? null;
   };
 
   const draftTitle = signal("");
@@ -55,7 +55,7 @@ export function ItemActionDialogs(props: { store: CurioStore }) {
   effect(() => {
     const req = active();
     if (!req) return;
-    const it = store.items().find((i) => i.id === req.itemId);
+    const it = store.itemsById().get(req.itemId);
     if (!it) return;
     if (req.kind === "rename") {
       draftTitle.set(it.title);

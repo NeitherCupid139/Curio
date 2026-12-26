@@ -261,6 +261,13 @@ export const BACKUP_KEEP_OPTIONS: { value: string; label: string }[] = [
   { value: "20", label: "20 份" },
 ];
 
+export const THUMB_CACHE_MB_OPTIONS: { value: string; label: string }[] = [
+  { value: "128", label: "128 MB" },
+  { value: "256", label: "256 MB" },
+  { value: "512", label: "512 MB" },
+  { value: "1024", label: "1 GB" },
+];
+
 export const THEME_OPTIONS: { value: string; label: string }[] = [
   { value: "system", label: "跟随系统" },
   { value: "light", label: "浅色" },
@@ -298,6 +305,7 @@ export const SEARCH_INDEX: SearchEntry[] = [
   { section: "appearance", sectionLabel: "外观", title: "配色主题", desc: "切换默认、花瓣、薄雾、草地、黄昏、潮汐、杏子、极光、沙丘或云岚配色", titleKey: "settings.appearance.theme", descKey: "settings.appearance.themeDesc", keywords: "配色 主题 颜色 花瓣 薄雾 草地 黄昏 潮汐 杏子 极光 沙丘 云岚 color palette" },
   { section: "appearance", sectionLabel: "外观", title: "默认画廊排布", desc: "瀑布流、网格或列表排列素材", titleKey: "settings.appearance.layoutTitle", descKey: "settings.appearance.layoutDesc", keywords: "排布 布局 瀑布流 网格 列表 layout masonry grid list" },
   { section: "library", sectionLabel: "素材库", title: "本地素材库目录", desc: "素材文件、缩略图与配置文件的存储路径", titleKey: "settings.library.dirTitle", descKey: "settings.library.dirDesc", keywords: "目录 路径 素材库 存储 访达 finder" },
+  { section: "library", sectionLabel: "素材库", title: "缩略图磁盘缓存", desc: "查看双档缩略图占用、调节 LRU 上限并清理或重建缓存", titleKey: "settings.library.cacheGroup", descKey: "settings.library.cacheUsageDesc", keywords: "缩略图 缓存 磁盘 LRU 清理 重建 压缩 内存 cache thumbnail" },
   { section: "backup", sectionLabel: "云盘备份", title: "连接云盘", desc: "连接 iCloud 云盘、谷歌云盘或 OneDrive 同步目录进行增量备份", titleKey: "backup.selectCloud", descKey: "backup.selectCloudDesc", keywords: "备份 云盘 同步 iCloud 谷歌云盘 Google Drive OneDrive backup cloud sync" },
   { section: "backup", sectionLabel: "云盘备份", title: "自动定时备份", desc: "按设定周期自动将素材库增量备份至已连接云盘", titleKey: "backup.autoTitle", descKey: "backup.autoDesc", keywords: "自动备份 定时 周期 策略 auto backup" },
   { section: "backup", sectionLabel: "云盘备份", title: "历史快照与恢复", desc: "查看云盘历史备份版本并一键恢复素材库", titleKey: "backup.snapshotsGroup", descKey: "backup.snapshotsDesc", keywords: "历史 快照 恢复 还原 snapshot restore" },

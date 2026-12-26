@@ -2,7 +2,7 @@
 // [OUTPUT]: 导出 TopBar（单行顶栏：侧栏展开钮、视图标题与计数、搜索框、筛选、排布与排序双行视图菜单（待审核视图附带转盘模式）、信息卡片/纯图切换与右侧详情栏开关）
 // [POS]: curio/components 的主舞台顶栏，全视图统一提供检索、筛选、排布排序与信息卡片切换。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
-import { Text, token, View, type InputRef } from "nsh";
+import { signal, Text, token, View, type InputRef } from "nsh";
 import { titleBar } from "nsh/desktop";
 import { Button, ButtonFace } from "../../components/ui/button";
 import { Icon } from "../../components/ui/icon";
@@ -30,6 +30,7 @@ export function TopBar(props: {
   searchInputRef?: (ref: InputRef) => void;
 }) {
   const { store } = props;
+  const viewMenuOpen = signal(false);
   const inReview = () => store.activeNav() === "sys:to_review";
   const inReviewDeck = () => inReview() && store.reviewViewMode() === "deck";
   const activeLayoutKey = () => (inReviewDeck() ? "deck" : store.layoutMode());
@@ -148,6 +149,8 @@ export function TopBar(props: {
 
           {/* 视图排布 + 排序方式双行弹出菜单 */}
           <Popover
+            open={viewMenuOpen()}
+            onOpenChange={(open) => viewMenuOpen.set(open)}
             placement="bottom"
             align="end"
             accessibilityLabel={t("topbar.viewAndSort")}
@@ -160,6 +163,7 @@ export function TopBar(props: {
               </ButtonFace>
             }
           >
+            {viewMenuOpen() ? (
             <View style={{ width: inReview() ? 356 : 292, gap: 12 }}>
               {/* 第一行：排布方式 Tab（待审核视图附加转盘模式） */}
               <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
@@ -225,6 +229,7 @@ export function TopBar(props: {
                 </Tabs>
               </View>
             </View>
+            ) : null}
           </Popover>
 
           <Tooltip

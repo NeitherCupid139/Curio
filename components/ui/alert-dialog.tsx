@@ -2,7 +2,7 @@
 // [OUTPUT]: 导出 AlertDialog/AlertDialogTrigger/AlertDialogClose/AlertDialogPopup/AlertDialogHeader/AlertDialogFooter/AlertDialogTitle/AlertDialogDescription
 // [POS]: components/ui 的确认框。与 Dialog 同门面（lg/5 投影）但无右上关闭钮，页脚带圆角底条，取消钮关窗、确认钮由调用方接管；平台淡入淡出进出场（200ms），弹窗体 0.96→1 缩放入场（250ms smoothOut，关闭 150ms 回落），居中弹出，遮罩同步淡化。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
-import { context, signal, Text, View, type JSX } from "nsh";
+import { context, effect, signal, Text, View, type JSX } from "nsh";
 import { Dialog as BaseDialog } from "nsh/base";
 import { Button, type ButtonProps } from "./button";
 import { cn } from "./utils";
@@ -62,11 +62,20 @@ export function AlertDialogClose(props: ButtonProps) {
 
 export function AlertDialogPopup(props: { class?: string; testID?: string; children?: JSX.Element }) {
   const ctx = AlertDialogCtx();
+  const mounted = signal(ctx.openOf());
+  effect(() => {
+    if (ctx.openOf() && !mounted()) {
+      mounted.set(true);
+    }
+  });
   return (
     <BaseDialog
       open={ctx.openOf()}
       onOpenChange={(e) => {
         if (!e.open) ctx.close();
+      }}
+      onClose={() => {
+        if (!ctx.openOf()) mounted.set(false);
       }}
       testID={props.testID}
       animation="fade"
@@ -77,7 +86,7 @@ export function AlertDialogPopup(props: { class?: string; testID?: string; child
       backdropClass="bg-black/32"
       accessibilityLabel="确认对话框"
     >
-      {props.children}
+      {mounted() ? props.children : null}
     </BaseDialog>
   );
 }

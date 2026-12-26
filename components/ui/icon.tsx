@@ -2,7 +2,7 @@
 // [OUTPUT]: 导出 Icon 组件、iconUri 与图标名表
 // [POS]: components/ui 的图标层。主体经 nsgo-icons-kubai Go 包原生渲染（分层上色、阴影高光与 hover 动效由包承载；accent 入参优先，语义色入参作 accent，中性色按 kubai 名哈希轮换官方六色 ICON_ACCENTS）；23 枚功能件（勾/叉/步进/加载/环形进度等，ring-spinner 取自 MIT 开源 n3r4zzurr0/svg-spinners 的 90-ring-with-bg）保留 currentColor 单色 Image 路径；旧 lucide 名经 ALIASES 映射至 kubai 名，外壳盒放宽至整画布居中。所有 ui 组件取图标经此文件，不直接写 SVG。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
-import { effect, Image, reduceMotion, signal, token, View } from "nsh";
+import { cleanup, effect, Image, reduceMotion, signal, token, View } from "nsh";
 import { KubaiIcon } from "curio-native";
 import { KUBAI_NAMES } from "./icons-data";
 import { cn } from "./utils";
@@ -430,6 +430,7 @@ export function Icon(props: {
       animTimer = null;
     }
   };
+  cleanup(stopAnim);
 
   const animateTo = (on: boolean) => {
     const target = on ? 1 : 2;

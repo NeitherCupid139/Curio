@@ -298,6 +298,7 @@ export function ImageDetailStage(props: { store: CurioStore; sidebarOpen: boolea
                     </View>
                   }
                 >
+                  {versionMenuOpen() ? (
                   <View style={{ width: 316, gap: 6 }}>
                     <View
                       style={{
@@ -378,6 +379,7 @@ export function ImageDetailStage(props: { store: CurioStore; sidebarOpen: boolea
                       </Each>
                     </View>
                   </View>
+                  ) : null}
                 </Popover>
               ) : (
                 <Text

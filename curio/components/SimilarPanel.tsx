@@ -6,7 +6,7 @@ import { computed, Image, Scroll, Text, token, View } from "nsh";
 import { Icon } from "../../components/ui/icon";
 import { ItemContextMenu } from "./ItemContextMenu";
 import { t } from "../i18n";
-import type { CurioStore } from "../store";
+import { pickThumbUri, type CurioStore } from "../store";
 import { C, FONT, MONO } from "../theme";
 import type { ReferenceItem } from "../types";
 
@@ -48,9 +48,9 @@ export function SimilarPanel(props: { store: CurioStore; current: ReferenceItem 
                     }}
                   >
                     <View style={{ width: "100%", height: 112, position: "relative", backgroundColor: C.muted }}>
-                      {m().item.thumbUri || (m().item.kind === "image" ? m().item.previewUri : "") ? (
+                      {pickThumbUri(m().item, "sm") ? (
                         <Image
-                          src={m().item.thumbUri || m().item.previewUri}
+                          src={pickThumbUri(m().item, "sm")}
                           style={{ width: "100%", height: "100%", objectFit: "cover" }}
                         />
                       ) : (

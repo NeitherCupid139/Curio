@@ -8,7 +8,8 @@ import { Button } from "../../components/ui/button";
 import { Icon } from "../../components/ui/icon";
 import { MOTION } from "../../components/ui/motion";
 import { t } from "../i18n";
-import { formatBytes, type CurioStore } from "../store";
+import { mainWindowHidden } from "../native/window-state";
+import { formatBytes, pickThumbUri, type CurioStore } from "../store";
 import { C, FONT, MONO } from "../theme";
 import type { ReferenceItem } from "../types";
 import { ItemContextMenu } from "./ItemContextMenu";
@@ -20,8 +21,10 @@ export interface CardClickOrigin {
   width: number;
 }
 
-const VIRTUAL_THRESHOLD = 16;
-const OVERSCAN = 200;
+const VIRTUAL_THRESHOLD = 24;
+const OVERSCAN_AHEAD = 840;
+const OVERSCAN_BEHIND = 360;
+const SCROLL_QUANTUM_PX = 48;
 const STAGE_PAD = 14;
 const MASONRY_GAP = 12;
 const GRID_GAP = 12;
@@ -29,14 +32,6 @@ const LIST_GAP = 4;
 const LIST_MIN_HEIGHT = 58;
 const CARD_CHROME_H = 56;
 const DEFAULT_STAGE_W = 1040;
-
-function thumbMaxPixelsForCols(cols: number): number {
-  if (cols >= 6) return 320;
-  if (cols === 5) return 360;
-  if (cols === 4) return 440;
-  if (cols === 3) return 520;
-  return 600;
-}
 
 interface CardPlacement {
   item: ReferenceItem;
@@ -146,7 +141,7 @@ function ReferenceCard(props: {
   store: CurioStore;
   item: ReferenceItem;
   minimal: boolean;
-  maxPixels: number;
+  thumbTier: "sm" | "lg";
   showPendingBadge: boolean;
   onOpenDetail: (origin?: CardClickOrigin) => void;
   onClassify: () => void;
@@ -206,9 +201,11 @@ function ReferenceCard(props: {
           overflow: "hidden",
         }}
       >
-        {props.item.thumbUri || (props.item.kind === "image" ? props.item.previewUri : "") ? (
+        {pickThumbUri(props.item, props.thumbTier) ? (
           <Image
-            src={props.item.thumbUri || props.item.previewUri}
+            src={pickThumbUri(props.item, props.thumbTier)}
+            placeholder={props.thumbTier === "lg" && props.item.thumbSmallUri ? props.item.thumbSmallUri : undefined}
+            fadeDuration={0}
             accessibilityLabel={props.item.title}
             style={{ width: "100%", height: "100%", objectFit: "cover" }}
           />
@@ -489,9 +486,10 @@ function ReferenceListRow(props: {
           flexShrink: 0,
         }}
       >
-        {props.item.thumbUri || (props.item.kind === "image" ? props.item.previewUri : "") ? (
+        {pickThumbUri(props.item, "sm") ? (
           <Image
-            src={props.item.thumbUri || props.item.previewUri}
+            src={pickThumbUri(props.item, "sm")}
+            fadeDuration={0}
             accessibilityLabel={props.item.title}
             style={{ width: "100%", height: "100%", objectFit: "cover" }}
           />
@@ -602,9 +600,10 @@ export function MasonryGrid(props: {
   const listRowHeight = computed(() => Math.max(Math.round(listThumbSize() * 0.72) + 16, LIST_MIN_HEIGHT));
 
   const scrollY = signal(0);
+  const scrollDir = signal<1 | -1>(1);
   const viewportH = signal(900);
   const stageWidth = signal(DEFAULT_STAGE_W);
-  const thumbMaxPx = computed(() => thumbMaxPixelsForCols(colCount()));
+  let lastRawScrollY = 0;
   // 窗口缩放期间抑制卡片位移动画，避免重排时节点抖动
   const resizing = signal(false);
   let resizeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -621,15 +620,28 @@ export function MasonryGrid(props: {
   });
 
   const handleScroll = (e: { offset: { y: number }; size: { height: number } }) => {
+    const y = Math.max(0, Math.round(e.offset.y));
+    const h = Math.round(e.size.height);
+    const dy = y - lastRawScrollY;
+    lastRawScrollY = y;
+    if (dy > 4 && scrollDir() !== 1) scrollDir.set(1);
+    else if (dy < -4 && scrollDir() !== -1) scrollDir.set(-1);
+
     if (list().length > VIRTUAL_THRESHOLD) {
-      const y = Math.max(0, Math.round(e.offset.y));
-      if (Math.abs(y - scrollY()) >= 100) {
+      if (Math.abs(y - scrollY()) >= SCROLL_QUANTUM_PX || y === 0) {
         scrollY.set(y);
       }
     }
-    const h = Math.round(e.size.height);
     if (h > 0 && Math.abs(h - viewportH()) >= 8) {
       viewportH.set(h);
+    }
+    if (store.pagedMode()) {
+      const totalH = mode() === "list" ? listWindow().totalHeight : stageLayout().totalHeight;
+      if (totalH > 0 && y + (h || viewportH()) >= totalH - 1200 && store.pagedHasMore()) {
+        store.loadMorePagedWindow();
+      } else if (y < 600 && store.pagedOffset() > 0) {
+        store.loadPrevPagedWindow();
+      }
     }
   };
 
@@ -647,6 +659,12 @@ export function MasonryGrid(props: {
 
   const stageWindow = computed(() => {
     const layout = stageLayout();
+    if (mainWindowHidden()) {
+      return {
+        placements: [] as CardPlacement[],
+        totalHeight: layout.totalHeight,
+      };
+    }
     const total = layout.placements.length;
     if (total <= VIRTUAL_THRESHOLD) {
       return {
@@ -655,8 +673,10 @@ export function MasonryGrid(props: {
       };
     }
     const y = Math.min(scrollY(), Math.max(0, layout.totalHeight - 1));
-    const minY = y - OVERSCAN;
-    const maxY = y + viewportH() + OVERSCAN;
+    const topPad = scrollDir() < 0 ? OVERSCAN_AHEAD : OVERSCAN_BEHIND;
+    const botPad = scrollDir() > 0 ? OVERSCAN_AHEAD : OVERSCAN_BEHIND;
+    const minY = y - topPad;
+    const maxY = y + viewportH() + botPad;
     return {
       placements: sliceVisiblePlacements(layout.placements, minY, maxY, layout.maxCardH),
       totalHeight: layout.totalHeight,
@@ -669,12 +689,17 @@ export function MasonryGrid(props: {
     const rowH = listRowHeight();
     const stride = rowH + LIST_GAP;
     const totalHeight = total > 0 ? total * rowH + (total - 1) * LIST_GAP : 0;
+    if (mainWindowHidden()) {
+      return { rows: [] as Array<{ item: ReferenceItem; y: number; h: number }>, totalHeight };
+    }
     let start = 0;
     let end = total;
     if (total > VIRTUAL_THRESHOLD) {
       const y = Math.min(scrollY(), Math.max(0, totalHeight - 1));
-      start = Math.max(0, Math.floor((y - OVERSCAN) / stride));
-      end = Math.min(total, Math.ceil((y + viewportH() + OVERSCAN) / stride));
+      const topPad = scrollDir() < 0 ? OVERSCAN_AHEAD : OVERSCAN_BEHIND;
+      const botPad = scrollDir() > 0 ? OVERSCAN_AHEAD : OVERSCAN_BEHIND;
+      start = Math.max(0, Math.floor((y - topPad) / stride));
+      end = Math.min(total, Math.ceil((y + viewportH() + botPad) / stride));
     }
     const rows = items.slice(start, end).map((item, i) => ({
       item,
@@ -789,7 +814,7 @@ export function MasonryGrid(props: {
           }}
           class="min-h-0 flex-1"
           contentStyle={{ padding: 12 }}
-          scrollEventThrottle={32}
+          scrollEventThrottle={16}
           onScroll={handleScroll}
         >
           <View
@@ -834,7 +859,7 @@ export function MasonryGrid(props: {
           }}
           class="min-h-0 flex-1"
           contentStyle={{ padding: STAGE_PAD }}
-          scrollEventThrottle={32}
+          scrollEventThrottle={16}
           onScroll={handleScroll}
         >
           <View
@@ -861,8 +886,8 @@ export function MasonryGrid(props: {
                   <ReferenceCard
                     store={store}
                     item={p().item}
-                    maxPixels={thumbMaxPx()}
                     minimal={store.cardMinimal()}
+                    thumbTier={colCount() >= 5 ? "sm" : "lg"}
                     showPendingBadge={inReview()}
                     onOpenDetail={(origin) => props.onOpenDetail(p().item.id, origin)}
                     onToggleFavorite={() => store.toggleFavorite(p().item.id)}

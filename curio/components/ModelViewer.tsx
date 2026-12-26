@@ -2,9 +2,10 @@
 // [OUTPUT]: 导出 ModelViewer（原生 NSH GPU View + wgpu 4× MSAA 3D 查看器：Studio IBL PBR / 白模 / 抗锯齿线框、拖拽轨道旋转、Shift 拖拽平移、滚轮与捏合缩放、预设视角与几何统计）
 // [POS]: curio/components 的内置 3D 模型预览器，由 ImageDetailStage 在打开 .glb/.gltf/.obj/.stl 素材时挂载。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
-import { effect, keymap, PanResponder, signal, Text, token, View } from "nsh";
+import { cleanup, effect, keymap, PanResponder, signal, Text, token, View } from "nsh";
+import { mainWindowHidden } from "../native/window-state";
 import {
-  getModelInfo,
+  clearModelCache,
   ModelViewport,
   modelViewportMode,
   modelViewportPanX,
@@ -50,23 +51,18 @@ export function ModelViewer(props: {
   const wireframe = () => modelViewportMode() === "wireframe";
   const clay = () => modelViewportMode() === "clay";
 
-  // 切换模型文件时重置视角与着色模式并读取几何统计
+  // 切换模型文件时重置视角与着色模式（几何统计由原生 GPU 线程 onStatus 异步回报，不阻塞 JS 主线程）
   effect(() => {
-    const path = props.filePath;
+    void props.filePath;
     stats.set(null);
     loadError.set("");
     modelViewportMode.set("pbr");
     modelViewportSetPreset(DEFAULT_YAW, DEFAULT_PITCH, DEFAULT_DIST);
-    if (!path) return;
-    try {
-      const raw = getModelInfo(path);
-      const res = JSON.parse(raw || "{}") as ModelInfoResult;
-      if (res.triangles > 0) {
-        stats.set(res);
-      }
-    } catch {
-      // 详细错误由 GPU View onStatus 事件呈现
-    }
+  });
+
+  // 卸载 3D 查看器时主动释放 CPU 侧顶点与 RGBA 贴图缓存
+  cleanup(() => {
+    clearModelCache();
   });
 
   const applyPreset = (yaw: number, pitch: number, dist = 0) => {
@@ -279,17 +275,19 @@ export function ModelViewer(props: {
           overflow: "hidden",
         }}
       >
-        <ModelViewport
-          src={props.filePath}
-          mode={modelViewportMode()}
-          yaw={modelViewportYaw()}
-          pitch={modelViewportPitch()}
-          zoom={modelViewportZoomLevel()}
-          panX={modelViewportPanX()}
-          panY={modelViewportPanY()}
-          onStatus={handleGpuStatus}
-          style={{ width: "100%", height: "100%" }}
-        />
+        {!mainWindowHidden() ? (
+          <ModelViewport
+            src={props.filePath}
+            mode={modelViewportMode()}
+            yaw={modelViewportYaw()}
+            pitch={modelViewportPitch()}
+            zoom={modelViewportZoomLevel()}
+            panX={modelViewportPanX()}
+            panY={modelViewportPanY()}
+            onStatus={handleGpuStatus}
+            style={{ width: "100%", height: "100%" }}
+          />
+        ) : null}
 
         {loadError() ? (
           <View

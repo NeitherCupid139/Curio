@@ -57,10 +57,10 @@ members:
   toggle.tsx: components/ui 的双态钮。描边可选，按下填 input 色；Group 管理多/单选集合。
   toolbar.tsx: components/ui 的工具条。白面描边圆角容器，组内控件横排，组间竖线分隔，容器状态变更走 MOTION.quick 过渡。
   # overlay · 浮层与反馈
-  alert-dialog.tsx: components/ui 的确认框。与 Dialog 同门面但无右上关闭钮，取消钮关窗、确认钮由调用方接管。
-  command.tsx: components/ui 的命令面板。顶部搜索行（共用无框字段类），中部分组列表（行纵距 6px），底部快捷键提示；Palette 为受控弹层并独占 ⌘K，Dialog 在其外包搜索触发器；弹窗体走 popupScale 0.96→1 缩放入场（250ms/150ms）。
+  alert-dialog.tsx: components/ui 的确认框。与 Dialog 同门面但无右上关闭钮，取消钮关窗、确认钮由调用方接管，关闭态自动卸载子树。
+  command.tsx: components/ui 的命令面板。顶部搜索行（共用无框字段类），中部分组列表（行纵距 6px），底部快捷键提示；Palette 为受控弹层并独占 ⌘K，关闭态自动卸载子树，Dialog 在其外包搜索触发器；弹窗体走 popupScale 0.96→1 缩放入场（250ms/150ms）。
   context-menu.tsx: components/ui 的右键菜单。与 Menu 共用行形态，triggerClass/triggerStyle 透传触发容器尺寸，ContextMenuSubTrigger 为被动行并带右箭头供子菜单悬停/点击展开。
-  dialog.tsx: components/ui 的模态框。根组件管开关并汇总各区存在性，根 View 可传 class 承接宿主高度，Popup 承载白面圆角容器与关闭钮，弹窗体走 popupScale 0.96→1 缩放入场（250ms/150ms）。
+  dialog.tsx: components/ui 的模态框。根组件管开关并汇总各区存在性，根 View 可传 class 承接宿主高度，Popup 承载白面圆角容器与关闭钮，关闭态自动卸载子树，弹窗体走 popupScale 0.96→1 缩放入场（250ms/150ms）。
   drawer.tsx: components/ui 的抽屉。按 position 四向贴边（默认底），抓手条绝对悬浮对应边，各区内边距联动，由原生 BaseSheet 滑入滑出。
   menu.tsx: components/ui 的下拉菜单。白面小圆角（lg/5 投影加顶部内高光），行高 28px，危险变体红字，勾选/单选行左侧 16px 打勾；触发面须为 ButtonFace 被动面。
   popover.tsx: components/ui 的浮层卡。白面描边圆角，内边距 16px，触发面由调用方传入且须为 ButtonFace 被动面；受控 open 显式传入时下发，未传保持原生非受控。

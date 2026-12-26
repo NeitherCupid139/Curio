@@ -21,13 +21,14 @@ import {
   SETTINGS_SECTIONS,
   SHORTCUTS,
   THEME_OPTIONS,
+  THUMB_CACHE_MB_OPTIONS,
   type SectionKey,
 } from "../settingsData";
 import { applyLocale, locale, LOCALE_OPTIONS, t, themeDisplayName, type Locale } from "../i18n";
-import { isVLMReady, type CurioStore } from "../store";
+import { formatBytes, isVLMReady, type CurioStore } from "../store";
 import { applyColorSchemeMode, applyThemeId, C, colorSchemeMode, FONT, MONO, themeId } from "../theme";
 import { CURIO_THEMES, type ColorSchemeMode, type ThemeId, type ThemePreset } from "../themes";
-import type { LayoutMode, VLMConfig } from "../types";
+import type { LayoutMode, ThumbCacheStats, VLMConfig } from "../types";
 import { AISettingsPanel } from "./AISettingsPanel";
 import { BackupSettingsPanel, providerDisplayName } from "./BackupSettingsPanel";
 
@@ -72,7 +73,13 @@ export function SettingsDialog(props: {
   const installingUpdate = signal(false);
   const updateInfo = signal<UpdateInfoState | null>(null);
   const updateError = signal("");
+  const cacheStats = signal<ThumbCacheStats | null>(null);
   let wasOpen = false;
+
+  const refreshCacheStats = () => {
+    if (!props.store) return;
+    cacheStats.set(props.store.getThumbCacheStats());
+  };
 
   const handleCheckUpdate = async () => {
     checkingUpdate.set(true);
@@ -159,13 +166,24 @@ export function SettingsDialog(props: {
           tab.set(initial === "vlm" ? "ai" : initial === "library" ? "library" : "general");
         }
         searchQuery.set("");
+        refreshCacheStats();
       });
     }
     wasOpen = isOpen;
   });
 
+  effect(() => {
+    if (props.open && tab() === "library") {
+      refreshCacheStats();
+    }
+  });
+
   const sectionLabel = (key: SectionKey): string => t(`settings.section.${key}`);
   const localeSelectItems: SelectOption[] = LOCALE_OPTIONS.map((opt) => ({
+    value: opt.value,
+    title: opt.label,
+  }));
+  const cacheCapItems: SelectOption[] = THUMB_CACHE_MB_OPTIONS.map((opt) => ({
     value: opt.value,
     title: opt.label,
   }));
@@ -494,6 +512,97 @@ export function SettingsDialog(props: {
                         </Text>
                       </View>
                     </SettingsGroup>
+
+                    {props.store ? (
+                      <SettingsGroup title={t("settings.library.cacheGroup")}>
+                        <SettingRow
+                          title={t("settings.library.cacheUsageTitle")}
+                          desc={
+                            cacheStats()
+                              ? t("settings.library.cacheUsageDetail", {
+                                  total: formatBytes(cacheStats()!.totalBytes),
+                                  lgCount: cacheStats()!.lgFiles,
+                                  lgSize: formatBytes(cacheStats()!.lgBytes),
+                                  smCount: cacheStats()!.smFiles,
+                                  smSize: formatBytes(cacheStats()!.smBytes),
+                                })
+                              : t("settings.library.cacheUsageDesc")
+                          }
+                        >
+                          <Button size="sm" variant="outline" onPress={refreshCacheStats}>
+                            {t("common.refresh")}
+                          </Button>
+                        </SettingRow>
+
+                        <SettingRow
+                          title={t("settings.library.cacheLruTitle")}
+                          desc={t("settings.library.cacheLruDesc")}
+                        >
+                          <View style={{ width: 120 }}>
+                            <Select
+                              size="sm"
+                              items={cacheCapItems}
+                              value={String(props.store.thumbCacheMaxMb())}
+                              onChange={(v) => {
+                                const n = Number(v);
+                                if (Number.isFinite(n) && n >= 64) {
+                                  props.store!.setThumbCacheMaxMb(n);
+                                  refreshCacheStats();
+                                }
+                              }}
+                              accessibilityLabel={t("settings.library.cacheLruTitle")}
+                            />
+                          </View>
+                        </SettingRow>
+
+                        <SettingRow
+                          title={t("settings.library.cacheActionsTitle")}
+                          desc={
+                            cacheStats()?.oversizedLgFiles
+                              ? t("settings.library.cacheOversizedHint", { count: cacheStats()!.oversizedLgFiles })
+                              : t("settings.library.cacheActionsDesc")
+                          }
+                          last
+                        >
+                          <View style={{ flexDirection: "row", gap: 6 }}>
+                            {cacheStats()?.oversizedLgFiles ? (
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                onPress={() => {
+                                  props.store!.compactOversizedThumbsNow();
+                                  refreshCacheStats();
+                                }}
+                              >
+                                {t("settings.library.cacheCompactBtn")}
+                              </Button>
+                            ) : null}
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onPress={() => {
+                                props.store!.runThumbGcNow();
+                                refreshCacheStats();
+                              }}
+                            >
+                              {t("settings.library.cacheCleanBtn")}
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled={props.store.rebuildingThumbs()}
+                              onPress={() => {
+                                void props.store!.rebuildAllThumbnails().then(refreshCacheStats);
+                              }}
+                            >
+                              {props.store.rebuildingThumbs()
+                                ? t("settings.library.cacheRebuildingBtn")
+                                : t("settings.library.cacheRebuildBtn")}
+                            </Button>
+                          </View>
+                        </SettingRow>
+                      </SettingsGroup>
+                    ) : null}
                   </View>
                 ) : tab() === "backup" ? (
                   <BackupSettingsPanel

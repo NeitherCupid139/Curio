@@ -51,7 +51,7 @@ export function BottomBar(props: { store: CurioStore }) {
       {/* 左侧计数 */}
       <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 6 }}>
         <Text style={{ fontFamily: FONT, fontSize: 12, color: C.text2 }}>
-          {t("bottom.itemCount", { count: store.visibleItems().length })}
+          {t("bottom.itemCount", { count: store.visibleTotalCount() })}
         </Text>
       </View>
 
