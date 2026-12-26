@@ -121,6 +121,8 @@ jobs:
             exit 1
           fi
 
+          node scripts/perf-gate.mjs --app "$APP_PATH" --seed-items 10000
+
           DMG_OUT="dist/releases/curio-${VERSION}-macos-arm64.dmg"
           brew install create-dmg || true
           bash scripts/package-dmg.sh "$APP_PATH" "$DMG_OUT" "Curio"
@@ -173,6 +175,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           nsh check
+          node scripts/perf-gate.mjs --rust-only
 
       - name: Package Windows ZIP
         shell: pwsh

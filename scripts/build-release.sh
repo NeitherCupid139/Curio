@@ -12,9 +12,15 @@ cargo test --manifest-path ext/curio-native/Cargo.toml
 
 if [ "$TARGET" = "macos" ]; then
   nsh package --target macos --arch arm64 --app-version "$VERSION" --sign - -o dist/macos
+  if [ "${SKIP_PERF_GATE:-0}" != "1" ]; then
+    node scripts/perf-gate.mjs --app "dist/macos/Curio.app" --seed-items 10000
+  fi
   mkdir -p dist/releases
   bash scripts/package-dmg.sh "dist/macos/Curio.app" "dist/releases/curio-${VERSION}-macos-arm64.dmg" "Curio"
   (cd dist/releases && shasum -a 256 "curio-${VERSION}-macos-arm64.dmg" > "curio-${VERSION}-macos-arm64.dmg.sha256")
 else
+  if [ "${SKIP_PERF_GATE:-0}" != "1" ]; then
+    node scripts/perf-gate.mjs --rust-only
+  fi
   nsh package --target "$TARGET" --app-version "$VERSION" -o "dist/$TARGET"
 fi
