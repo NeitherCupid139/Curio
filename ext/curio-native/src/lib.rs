@@ -4,9 +4,9 @@
 //! Everything NSH TSX can do directly (UI, state, Tray, Menu, Window, fetch VLM, updater,
 //! i18n, Clipboard, FileDialog, openPath/revealPath) lives in TypeScript.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,6 +21,7 @@ use nsh_gpu::GpuRegistry as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub mod db;
 mod kubai;
 mod kubai_data;
 mod model_viewer;
@@ -28,6 +29,7 @@ mod model_viewer;
 static LIBRARY_VERSION: AtomicU64 = AtomicU64::new(1);
 static WATCH_STARTED: OnceLock<Mutex<bool>> = OnceLock::new();
 static LAST_LOCAL_LIB_SIG: OnceLock<Mutex<Option<(SystemTime, u64)>>> = OnceLock::new();
+static LAST_LOCAL_DB_VER: AtomicU64 = AtomicU64::new(0);
 
 /// Exported to TSX as `import { CurioNative, KubaiIcon } from "curio-native"`
 /// plus GPU view renderer `"curio/model-viewport"` via `gpuView(...)`.
@@ -47,6 +49,40 @@ struct ImageMeta {
     palette: Vec<String>,
     sha256: String,
     size_bytes: u64,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    thumb_path: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    thumb_small_path: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ThumbGcReport {
+    removed_orphans: u64,
+    evicted_lru: u64,
+    total_bytes: u64,
+    remaining_files: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ThumbCacheStats {
+    total_bytes: u64,
+    lg_bytes: u64,
+    sm_bytes: u64,
+    lg_files: u64,
+    sm_files: u64,
+    oversized_lg_files: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ThumbRecompressReport {
+    checked: u64,
+    recompressed: u64,
+    before_bytes: u64,
+    after_bytes: u64,
+    saved_bytes: u64,
 }
 
 #[derive(Deserialize)]
@@ -285,6 +321,49 @@ fn apply_frame_and_radius(img: DynamicImage, padding: u32, radius: u32, bg_hex: 
     DynamicImage::ImageRgba8(canvas)
 }
 
+fn write_jpeg_thumb(img: &DynamicImage, dst: &Path, max_dim: u32, quality: u8) -> Result<DynamicImage, String> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let cap = max_dim.clamp(64, 2048);
+    let (w, h) = img.dimensions();
+    let resized = if w > cap || h > cap {
+        img.resize(cap, cap, FilterType::Triangle)
+    } else {
+        img.clone()
+    };
+    let mut out = File::create(dst).map_err(|e| e.to_string())?;
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality.clamp(40, 95));
+    enc.encode_image(&resized.to_rgb8()).map_err(|e| e.to_string())?;
+    Ok(resized)
+}
+
+fn write_dual_thumbs_from_img(
+    img: &DynamicImage,
+    lg_path: &str,
+    sm_path: &str,
+    lg_dim: u32,
+    sm_dim: u32,
+) -> (String, String) {
+    let mut out_lg = String::new();
+    let mut out_sm = String::new();
+    let mut intermediate: Option<DynamicImage> = None;
+
+    if !lg_path.is_empty() && lg_dim > 0 {
+        if let Ok(resized_lg) = write_jpeg_thumb(img, Path::new(lg_path), lg_dim, 80) {
+            out_lg = lg_path.to_owned();
+            intermediate = Some(resized_lg);
+        }
+    }
+    if !sm_path.is_empty() && sm_dim > 0 {
+        let src_for_sm = intermediate.as_ref().unwrap_or(img);
+        if write_jpeg_thumb(src_for_sm, Path::new(sm_path), sm_dim, 78).is_ok() {
+            out_sm = sm_path.to_owned();
+        }
+    }
+    (out_lg, out_sm)
+}
+
 fn save_dynamic_image(img: &DynamicImage, dst: &Path, format_hint: Option<&str>, quality: u8) -> Result<(), String> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -414,15 +493,36 @@ impl CurioNative {
 
     /// Extracts image dimensions, dominant hex palette, SHA-256 and byte size as JSON.
     pub fn analyze_image(path: String) -> String {
+        Self::analyze_image_with_thumb(path, String::new(), 0)
+    }
+
+    /// Single-pass image analysis + compact JPEG thumbnail generation (avoids decoding full-res images twice).
+    pub fn analyze_image_with_thumb(path: String, thumb_path: String, max_dim: u32) -> String {
+        Self::analyze_image_dual_thumb(path, thumb_path, String::new(), max_dim, 0)
+    }
+
+    /// Single-pass image analysis + dual-tier (`480px` + `240px`) JPEG thumbnail generation.
+    pub fn analyze_image_dual_thumb(
+        path: String,
+        lg_path: String,
+        sm_path: String,
+        lg_dim: u32,
+        sm_dim: u32,
+    ) -> String {
         let p = Path::new(&path);
         let size_bytes = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
         let sha256 = compute_sha256_file(p).unwrap_or_default();
+        let mut generated_lg = String::new();
+        let mut generated_sm = String::new();
         let (width, height, palette) = ImageReader::open(p)
             .ok()
             .and_then(|r| r.with_guessed_format().ok())
             .and_then(|r| r.decode().ok())
             .map(|img| {
                 let (w, h) = img.dimensions();
+                let (lg, sm) = write_dual_thumbs_from_img(&img, &lg_path, &sm_path, lg_dim, sm_dim);
+                generated_lg = lg;
+                generated_sm = sm;
                 (w, h, extract_palette(&img, 6))
             })
             .unwrap_or((0, 0, Vec::new()));
@@ -433,8 +533,442 @@ impl CurioNative {
             palette,
             sha256,
             size_bytes,
+            thumb_path: generated_lg,
+            thumb_small_path: generated_sm,
         })
         .unwrap_or_default()
+    }
+
+    /// Generates a compact JPEG thumbnail (`max_dim` max side, quality 80) for an image file.
+    pub fn ensure_thumbnail(src_path: String, dst_path: String, max_dim: u32) -> bool {
+        if src_path.is_empty() || dst_path.is_empty() {
+            return false;
+        }
+        let Ok(img) = ImageReader::open(&src_path)
+            .and_then(|r| r.with_guessed_format())
+            .map_err(|_| ())
+            .and_then(|r| r.decode().map_err(|_| ()))
+        else {
+            return false;
+        };
+        write_jpeg_thumb(&img, Path::new(&dst_path), max_dim.max(64), 80).is_ok()
+    }
+
+    /// Ensures dual-tier thumbnails (`lg_path` + `sm_path`). If `lg_path` already exists on disk and only
+    /// `sm_path` is missing, resizes directly from `lg_path` without re-decoding the full-resolution source.
+    pub fn ensure_dual_thumbnails(
+        src_path: String,
+        lg_path: String,
+        sm_path: String,
+        lg_dim: u32,
+        sm_dim: u32,
+    ) -> String {
+        let lg_exists = !lg_path.is_empty() && Path::new(&lg_path).exists();
+        let sm_exists = !sm_path.is_empty() && Path::new(&sm_path).exists();
+        if lg_exists && (sm_path.is_empty() || sm_exists) {
+            return serde_json::json!({
+                "thumbPath": lg_path,
+                "thumbSmallPath": if sm_exists { sm_path } else { String::new() },
+            })
+            .to_string();
+        }
+        // Fast path: lg thumbnail already exists, only need 240px sm tier.
+        if lg_exists && !sm_path.is_empty() && !sm_exists {
+            if let Ok(lg_img) = ImageReader::open(&lg_path)
+                .and_then(|r| r.with_guessed_format())
+                .map_err(|_| ())
+                .and_then(|r| r.decode().map_err(|_| ()))
+            {
+                let sm_ok = write_jpeg_thumb(&lg_img, Path::new(&sm_path), sm_dim.max(64), 78).is_ok();
+                return serde_json::json!({
+                    "thumbPath": lg_path,
+                    "thumbSmallPath": if sm_ok { sm_path } else { String::new() },
+                })
+                .to_string();
+            }
+        }
+        if src_path.is_empty() {
+            return r#"{"thumbPath":"","thumbSmallPath":""}"#.to_owned();
+        }
+        let Ok(img) = ImageReader::open(&src_path)
+            .and_then(|r| r.with_guessed_format())
+            .map_err(|_| ())
+            .and_then(|r| r.decode().map_err(|_| ()))
+        else {
+            return r#"{"thumbPath":"","thumbSmallPath":""}"#.to_owned();
+        };
+        let (out_lg, out_sm) = write_dual_thumbs_from_img(&img, &lg_path, &sm_path, lg_dim, sm_dim);
+        serde_json::json!({
+            "thumbPath": out_lg,
+            "thumbSmallPath": out_sm,
+        })
+        .to_string()
+    }
+
+    /// Reclaims orphaned thumbnails in `<thumbs_dir>` (and `<thumbs_dir>/sm`) whose file stem is not in
+    /// `valid_ids_json`, then enforces a disk LRU byte budget (`max_bytes`) by evicting oldest-accessed files.
+    pub fn gc_thumbnails(thumbs_dir: String, valid_ids_json: String, max_bytes: u64) -> String {
+        let valid_ids: HashSet<String> = serde_json::from_str::<Vec<String>>(&valid_ids_json)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let root = Path::new(&thumbs_dir);
+        let mut removed_orphans = 0u64;
+        let mut evicted_lru = 0u64;
+        let mut kept: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+        let mut total_bytes = 0u64;
+
+        for dir in [root.to_path_buf(), root.join("sm")] {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let stem = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default();
+                let is_orphan = !valid_ids.is_empty() && !valid_ids.contains(stem);
+                if is_orphan {
+                    if fs::remove_file(&p).is_ok() {
+                        removed_orphans += 1;
+                    }
+                    continue;
+                }
+                if let Ok(meta) = entry.metadata() {
+                    let len = meta.len();
+                    let ts = meta
+                        .accessed()
+                        .or_else(|_| meta.modified())
+                        .unwrap_or(UNIX_EPOCH);
+                    total_bytes = total_bytes.saturating_add(len);
+                    kept.push((p, len, ts));
+                }
+            }
+        }
+
+        if max_bytes > 0 && total_bytes > max_bytes {
+            let target_bytes = (max_bytes as f64 * 0.85) as u64;
+            kept.sort_by_key(|(_, _, ts)| *ts);
+            let mut remaining = kept.len() as u64;
+            for (p, len, _) in kept {
+                if total_bytes <= target_bytes {
+                    break;
+                }
+                if fs::remove_file(&p).is_ok() {
+                    total_bytes = total_bytes.saturating_sub(len);
+                    evicted_lru += 1;
+                    remaining = remaining.saturating_sub(1);
+                }
+            }
+            return serde_json::to_string(&ThumbGcReport {
+                removed_orphans,
+                evicted_lru,
+                total_bytes,
+                remaining_files: remaining,
+            })
+            .unwrap_or_default();
+        }
+
+        serde_json::to_string(&ThumbGcReport {
+            removed_orphans,
+            evicted_lru,
+            total_bytes,
+            remaining_files: kept.len() as u64,
+        })
+        .unwrap_or_default()
+    }
+
+    /// Returns disk usage & file counts for both 480px (`thumbs/`) and 240px (`thumbs/sm/`) cache tiers.
+    pub fn get_thumbnail_cache_stats(thumbs_dir: String) -> String {
+        let root = Path::new(&thumbs_dir);
+        let mut lg_bytes = 0u64;
+        let mut sm_bytes = 0u64;
+        let mut lg_files = 0u64;
+        let mut sm_files = 0u64;
+        let mut oversized_lg_files = 0u64;
+
+        if let Ok(entries) = fs::read_dir(root) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                if let Ok(meta) = entry.metadata() {
+                    lg_bytes = lg_bytes.saturating_add(meta.len());
+                    lg_files += 1;
+                }
+                if let Ok((w, h)) = ImageReader::open(&p)
+                    .and_then(|r| r.with_guessed_format())
+                    .map_err(|_| ())
+                    .and_then(|r| r.into_dimensions().map_err(|_| ()))
+                {
+                    if w > 480 || h > 480 {
+                        oversized_lg_files += 1;
+                    }
+                }
+            }
+        }
+        if let Ok(entries) = fs::read_dir(root.join("sm")) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                if let Ok(meta) = entry.metadata() {
+                    sm_bytes = sm_bytes.saturating_add(meta.len());
+                    sm_files += 1;
+                }
+            }
+        }
+
+        serde_json::to_string(&ThumbCacheStats {
+            total_bytes: lg_bytes.saturating_add(sm_bytes),
+            lg_bytes,
+            sm_bytes,
+            lg_files,
+            sm_files,
+            oversized_lg_files,
+        })
+        .unwrap_or_default()
+    }
+
+    /// Recompresses oversized thumbnails in `<thumbs_dir>` (e.g. legacy 640px thumbs) down to `max_dim` (default 480px).
+    pub fn recompress_oversized_thumbnails(thumbs_dir: String, max_dim: u32) -> String {
+        let cap = max_dim.clamp(128, 1024);
+        let root = Path::new(&thumbs_dir);
+        let mut checked = 0u64;
+        let mut recompressed = 0u64;
+        let mut before_bytes = 0u64;
+        let mut after_bytes = 0u64;
+
+        if let Ok(entries) = fs::read_dir(root) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let ext = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                if ext != "jpg" && ext != "jpeg" && ext != "png" && ext != "webp" {
+                    continue;
+                }
+                checked += 1;
+                let orig_len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                let Ok((w, h)) = ImageReader::open(&p)
+                    .and_then(|r| r.with_guessed_format())
+                    .map_err(|_| ())
+                    .and_then(|r| r.into_dimensions().map_err(|_| ()))
+                else {
+                    continue;
+                };
+                if w <= cap && h <= cap {
+                    continue;
+                }
+                let Ok(img) = ImageReader::open(&p)
+                    .and_then(|r| r.with_guessed_format())
+                    .map_err(|_| ())
+                    .and_then(|r| r.decode().map_err(|_| ()))
+                else {
+                    continue;
+                };
+                let tmp = p.with_extension("recomp.tmp");
+                if write_jpeg_thumb(&img, &tmp, cap, 80).is_ok() {
+                    let new_len = fs::metadata(&tmp).map(|m| m.len()).unwrap_or(orig_len);
+                    if fs::rename(&tmp, &p).is_ok() {
+                        recompressed += 1;
+                        before_bytes = before_bytes.saturating_add(orig_len);
+                        after_bytes = after_bytes.saturating_add(new_len);
+                    } else {
+                        let _ = fs::remove_file(&tmp);
+                    }
+                } else {
+                    let _ = fs::remove_file(&tmp);
+                }
+            }
+        }
+
+        serde_json::to_string(&ThumbRecompressReport {
+            checked,
+            recompressed,
+            before_bytes,
+            after_bytes,
+            saved_bytes: before_bytes.saturating_sub(after_bytes),
+        })
+        .unwrap_or_default()
+    }
+
+    /// Removes all cached thumbnail files inside `<thumbs_dir>` and `<thumbs_dir>/sm` (originals in `media/` untouched).
+    pub fn clear_thumbnail_cache(thumbs_dir: String) -> String {
+        let root = Path::new(&thumbs_dir);
+        let mut removed_files = 0u64;
+        let mut freed_bytes = 0u64;
+        for dir in [root.to_path_buf(), root.join("sm")] {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                if fs::remove_file(&p).is_ok() {
+                    removed_files += 1;
+                    freed_bytes = freed_bytes.saturating_add(len);
+                }
+            }
+        }
+        serde_json::json!({
+            "removedFiles": removed_files,
+            "freedBytes": freed_bytes,
+        })
+        .to_string()
+    }
+
+    // -----------------------------------------------------------------------
+    // SQLite + FTS5 storage engine bindings (C2)
+    // -----------------------------------------------------------------------
+
+    /// Loads the full library state from SQLite (auto-migrating legacy `library.json` on first open).
+    pub fn db_load_state(root_dir: String) -> String {
+        let p = Path::new(&root_dir);
+        let out = db::load_full_state(p)
+            .map(|v| v.to_string())
+            .unwrap_or_else(|_| r#"{"exists":false,"state":null}"#.to_owned());
+        LAST_LOCAL_DB_VER.store(db::read_data_version(p), Ordering::SeqCst);
+        out
+    }
+
+    /// Loads only metadata, folders, and O(1) SQL aggregate nav stats (zero item row decoding).
+    pub fn db_load_meta(root_dir: String) -> String {
+        let p = Path::new(&root_dir);
+        let out = db::load_bootstrap_meta(p)
+            .map(|v| v.to_string())
+            .unwrap_or_else(|_| r#"{"exists":false,"meta":null,"stats":{"total":0}}"#.to_owned());
+        LAST_LOCAL_DB_VER.store(db::read_data_version(p), Ordering::SeqCst);
+        out
+    }
+
+    /// Atomically replaces the entire SQLite library state (used for initial seed or backup restore).
+    pub fn db_replace_state(root_dir: String, state_json: String) -> u64 {
+        match db::replace_full_state(Path::new(&root_dir), &state_json) {
+            Ok(ver) => {
+                LAST_LOCAL_DB_VER.store(ver, Ordering::SeqCst);
+                LIBRARY_VERSION.fetch_add(1, Ordering::SeqCst);
+                ver
+            }
+            Err(_) => 0,
+        }
+    }
+
+    /// Incrementally persists metadata and folders in O(1) without touching item rows.
+    pub fn db_save_meta(root_dir: String, meta_json: String) -> u64 {
+        match db::save_meta(Path::new(&root_dir), &meta_json) {
+            Ok(ver) => {
+                LAST_LOCAL_DB_VER.store(ver, Ordering::SeqCst);
+                LIBRARY_VERSION.fetch_add(1, Ordering::SeqCst);
+                ver
+            }
+            Err(_) => 0,
+        }
+    }
+
+    /// Incrementally upserts modified/new items + updates relational folder/tag & FTS5 trigram indexes.
+    pub fn db_upsert_items(root_dir: String, items_json: String) -> u64 {
+        match db::upsert_items(Path::new(&root_dir), &items_json) {
+            Ok(ver) => {
+                LAST_LOCAL_DB_VER.store(ver, Ordering::SeqCst);
+                LIBRARY_VERSION.fetch_add(1, Ordering::SeqCst);
+                ver
+            }
+            Err(_) => 0,
+        }
+    }
+
+    /// Incrementally deletes items by ID from SQLite + FTS5 indexes.
+    pub fn db_delete_items(root_dir: String, ids_json: String) -> u64 {
+        match db::delete_items(Path::new(&root_dir), &ids_json) {
+            Ok(ver) => {
+                LAST_LOCAL_DB_VER.store(ver, Ordering::SeqCst);
+                LIBRARY_VERSION.fetch_add(1, Ordering::SeqCst);
+                ver
+            }
+            Err(_) => 0,
+        }
+    }
+
+    /// Executes FTS5 trigram + short-term search and returns matching item IDs as JSON array.
+    pub fn db_search_ids(root_dir: String, query: String) -> String {
+        db::search_ids(Path::new(&root_dir), &query)
+            .and_then(|ids| serde_json::to_string(&ids).map_err(|e| e.to_string()))
+            .unwrap_or_else(|_| "[]".to_owned())
+    }
+
+    /// Executes SQL-filtered, sorted, paginated query (for O(visible window) large libraries).
+    pub fn db_query_items(root_dir: String, query_json: String) -> String {
+        let req: db::QueryRequest = serde_json::from_str(&query_json).unwrap_or_default();
+        db::query_items(Path::new(&root_dir), &req)
+            .map(|v| v.to_string())
+            .unwrap_or_else(|_| r#"{"total":0,"items":[]}"#.to_owned())
+    }
+
+    /// Checkpoints SQLite WAL and exports a compatible `library.json` snapshot for cloud backups.
+    pub fn db_checkpoint_export(root_dir: String, dst_json: String) -> u64 {
+        db::checkpoint_and_export_json(Path::new(&root_dir), Path::new(&dst_json))
+            .map(|n| n as u64)
+            .unwrap_or(0)
+    }
+
+    /// Prepares a compact `data:image/jpeg;base64,...` payload in-memory for VLM calls (zero temp files, zero JS byte loops).
+    pub fn prepare_vlm_image_data_uri(src_path: String, max_dim: u32, quality: u32) -> String {
+        let p = Path::new(&src_path);
+        let Ok(img) = ImageReader::open(p)
+            .and_then(|r| r.with_guessed_format())
+            .map_err(|_| ())
+            .and_then(|r| r.decode().map_err(|_| ()))
+        else {
+            // Fall back to raw file bytes if image crate cannot decode (e.g. HEIC/AVIF).
+            let Ok(raw) = fs::read(p) else {
+                return String::new();
+            };
+            if raw.is_empty() {
+                return String::new();
+            }
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            let mime = match ext.as_str() {
+                "png" => "image/png",
+                "webp" => "image/webp",
+                "gif" => "image/gif",
+                _ => "image/jpeg",
+            };
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
+            return format!("data:{mime};base64,{b64}");
+        };
+        let cap = max_dim.clamp(256, 2048);
+        let (w, h) = img.dimensions();
+        let resized = if w > cap || h > cap {
+            img.resize(cap, cap, FilterType::Triangle)
+        } else {
+            img
+        };
+        let mut buf = Cursor::new(Vec::<u8>::with_capacity(96 * 1024));
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality.clamp(50, 95) as u8);
+        if enc.encode_image(&resized.to_rgb8()).is_err() {
+            return String::new();
+        }
+        let b64 = base64::engine::general_purpose::STANDARD.encode(buf.get_ref());
+        format!("data:image/jpeg;base64,{b64}")
     }
 
     /// Runs built-in image tools (compress, convert, resize, transform/crop, stripExif).
@@ -718,6 +1252,11 @@ impl CurioNative {
         })
     }
 
+    /// Releases cached CPU vertex & texture buffers for 3D models.
+    pub fn clear_model_cache() {
+        model_viewer::clear_model_cache();
+    }
+
     /// Switches macOS `NSApplication` activation policy between `Regular` (shown in Dock)
     /// and `Accessory` (menu-bar tray only, hidden from Dock) when the main window hides/shows.
     pub fn set_dock_visible(visible: bool) {
@@ -834,12 +1373,55 @@ impl CurioNative {
         }
     }
 
+    /// Zero-allocation global pointer zone check on macOS:
+    /// returns `2` if inside `[min_x..=max_x, min_y..=max_y]`, `1` if `y <= near_y`, `0` if far, `-1` if unavailable.
+    pub fn cursor_in_rect(min_x: f64, max_x: f64, min_y: f64, max_y: f64, near_y: f64) -> i32 {
+        #[cfg(target_os = "macos")]
+        {
+            #[repr(C)]
+            #[derive(Copy, Clone)]
+            struct CGPoint {
+                x: f64,
+                y: f64,
+            }
+            #[link(name = "CoreGraphics", kind = "framework")]
+            unsafe extern "C" {
+                fn CGEventCreate(source: *const std::ffi::c_void) -> *const std::ffi::c_void;
+                fn CGEventGetLocation(event: *const std::ffi::c_void) -> CGPoint;
+            }
+            #[link(name = "CoreFoundation", kind = "framework")]
+            unsafe extern "C" {
+                fn CFRelease(cf: *const std::ffi::c_void);
+            }
+            unsafe {
+                let ev = CGEventCreate(std::ptr::null());
+                if ev.is_null() {
+                    return -1;
+                }
+                let pt = CGEventGetLocation(ev);
+                CFRelease(ev);
+                if pt.x >= min_x && pt.x <= max_x && pt.y >= min_y && pt.y <= max_y {
+                    return 2;
+                }
+                if pt.y <= near_y {
+                    return 1;
+                }
+                return 0;
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (min_x, max_x, min_y, max_y, near_y);
+            -1
+        }
+    }
+
     /// Monotonic version counter bumped on local atomic saves and external `library.json` changes.
     pub fn library_version() -> u64 {
         LIBRARY_VERSION.load(Ordering::SeqCst)
     }
 
-    /// Starts a lightweight background watcher on `<root_dir>/library.json`.
+    /// Starts an event-driven background watcher on `<root_dir>/library.json` (kqueue on macOS, polling fallback elsewhere).
     pub fn start_library_watcher(root_dir: String) {
         let mutex = WATCH_STARTED.get_or_init(|| Mutex::new(false));
         let mut started = mutex.lock().unwrap_or_else(|e| e.into_inner());
@@ -850,17 +1432,41 @@ impl CurioNative {
         drop(started);
 
         std::thread::spawn(move || {
-            let lib_path = Path::new(&root_dir).join("library.json");
-            let mut last_sig: Option<(SystemTime, u64)> = fs::metadata(&lib_path)
-                .ok()
-                .and_then(|m| Some((m.modified().ok()?, m.len())));
-            loop {
-                std::thread::sleep(std::time::Duration::from_millis(1500));
-                let cur_sig = fs::metadata(&lib_path)
-                    .ok()
-                    .and_then(|m| Some((m.modified().ok()?, m.len())));
-                if cur_sig != last_sig {
-                    last_sig = cur_sig;
+            let root = PathBuf::from(&root_dir);
+            let lib_path = root.join("library.json");
+            let db_file = db::db_path(&root);
+            let wal_file = root.join("library.db-wal");
+            let file_sig = |p: &Path| -> Option<(SystemTime, u64)> {
+                fs::metadata(p).ok().and_then(|m| Some((m.modified().ok()?, m.len())))
+            };
+            let mut last_sig = file_sig(&lib_path);
+            let mut last_db_sig = (file_sig(&db_file), file_sig(&wal_file));
+            let mut last_db_ver: u64 = if db_file.exists() {
+                db::read_data_version(&root)
+            } else {
+                0
+            };
+
+            let check_changed = |last_sig: &mut Option<(SystemTime, u64)>,
+                                 last_db_sig: &mut (Option<(SystemTime, u64)>, Option<(SystemTime, u64)>),
+                                 last_db_ver: &mut u64| {
+                let cur_db_sig = (file_sig(&db_file), file_sig(&wal_file));
+                if cur_db_sig != *last_db_sig {
+                    *last_db_sig = cur_db_sig;
+                    if db_file.exists() {
+                        let cur_ver = db::read_data_version(&root);
+                        if cur_ver != *last_db_ver {
+                            *last_db_ver = cur_ver;
+                            let local_ver = LAST_LOCAL_DB_VER.load(Ordering::SeqCst);
+                            if cur_ver > 0 && cur_ver != local_ver {
+                                LIBRARY_VERSION.fetch_add(1, Ordering::SeqCst);
+                            }
+                        }
+                    }
+                }
+                let cur_sig = file_sig(&lib_path);
+                if cur_sig != *last_sig {
+                    *last_sig = cur_sig;
                     let is_local_self_write = LAST_LOCAL_LIB_SIG
                         .get_or_init(|| Mutex::new(None))
                         .lock()
@@ -870,6 +1476,98 @@ impl CurioNative {
                         LIBRARY_VERSION.fetch_add(1, Ordering::SeqCst);
                     }
                 }
+            };
+
+            #[cfg(target_os = "macos")]
+            {
+                use std::ffi::CString;
+                use std::os::raw::{c_char, c_int};
+
+                #[repr(C)]
+                #[derive(Copy, Clone)]
+                struct KEvent {
+                    ident: usize,
+                    filter: i16,
+                    flags: u16,
+                    fflags: u32,
+                    data: isize,
+                    udata: *mut std::ffi::c_void,
+                }
+                #[repr(C)]
+                #[derive(Copy, Clone)]
+                struct Timespec {
+                    tv_sec: i64,
+                    tv_nsec: i64,
+                }
+                const O_EVTONLY: c_int = 0x8000;
+                const EVFILT_VNODE: i16 = -4;
+                const EV_ADD: u16 = 0x0001;
+                const EV_CLEAR: u16 = 0x0020;
+                const NOTE_DELETE: u32 = 0x0001;
+                const NOTE_WRITE: u32 = 0x0002;
+                const NOTE_EXTEND: u32 = 0x0004;
+                const NOTE_ATTRIB: u32 = 0x0008;
+                const NOTE_RENAME: u32 = 0x0020;
+
+                unsafe extern "C" {
+                    fn kqueue() -> c_int;
+                    fn kevent(
+                        kq: c_int,
+                        changelist: *const KEvent,
+                        nchanges: c_int,
+                        eventlist: *mut KEvent,
+                        nevents: c_int,
+                        timeout: *const Timespec,
+                    ) -> c_int;
+                    fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
+                    fn close(fd: c_int) -> c_int;
+                }
+
+                let _ = fs::create_dir_all(&root);
+                if let Ok(c_dir) = CString::new(root.to_string_lossy().as_bytes()) {
+                    unsafe {
+                        let kq = kqueue();
+                        let dir_fd = open(c_dir.as_ptr(), O_EVTONLY);
+                        if kq >= 0 && dir_fd >= 0 {
+                            let change = KEvent {
+                                ident: dir_fd as usize,
+                                filter: EVFILT_VNODE,
+                                flags: EV_ADD | EV_CLEAR,
+                                fflags: NOTE_DELETE | NOTE_WRITE | NOTE_EXTEND | NOTE_ATTRIB | NOTE_RENAME,
+                                data: 0,
+                                udata: std::ptr::null_mut(),
+                            };
+                            let mut out = change;
+                            let ts = Timespec { tv_sec: 30, tv_nsec: 0 };
+                            if kevent(kq, &change, 1, std::ptr::null_mut(), 0, std::ptr::null()) >= 0 {
+                                loop {
+                                    let n = kevent(kq, std::ptr::null(), 0, &mut out, 1, &ts);
+                                    if n < 0 {
+                                        std::thread::sleep(std::time::Duration::from_secs(2));
+                                    } else if n > 0 {
+                                        // Coalesce burst file writes inside root_dir before stat/check.
+                                        std::thread::sleep(std::time::Duration::from_millis(250));
+                                    }
+                                    check_changed(&mut last_sig, &mut last_db_sig, &mut last_db_ver);
+                                }
+                            }
+                            close(dir_fd);
+                            close(kq);
+                        } else {
+                            if dir_fd >= 0 {
+                                close(dir_fd);
+                            }
+                            if kq >= 0 {
+                                close(kq);
+                            }
+                        }
+                    }
+                }
+            }
+
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(2500));
+                check_changed(&mut last_sig, &mut last_db_sig, &mut last_db_ver);
             }
         });
     }
@@ -980,5 +1678,92 @@ mod tests {
         assert_eq!(parse_hex_rgba("透明"), None);
         assert_eq!(parse_hex_rgba("transparent"), Some([0, 0, 0, 0]));
         assert_eq!(parse_hex_rgba("#ff8800"), Some([255, 136, 0, 255]));
+    }
+
+    #[test]
+    fn analyze_image_with_thumb_and_vlm_data_uri_downscale() {
+        let dir = std::env::temp_dir().join(format!("curio_thumb_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let src = dir.join("big.png");
+        let thumb = dir.join("thumb.jpg");
+        write_test_png(&src, 1200, 800);
+
+        let raw = CurioNative::analyze_image_with_thumb(
+            src.to_string_lossy().into_owned(),
+            thumb.to_string_lossy().into_owned(),
+            480,
+        );
+        let meta: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(meta["width"], 1200);
+        assert_eq!(meta["height"], 800);
+        assert!(thumb.exists());
+
+        let thumb_img = ImageReader::open(&thumb).unwrap().decode().unwrap();
+        let (tw, th) = thumb_img.dimensions();
+        assert!(tw <= 480 && th <= 480);
+
+        let data_uri = CurioNative::prepare_vlm_image_data_uri(
+            src.to_string_lossy().into_owned(),
+            512,
+            78,
+        );
+        assert!(data_uri.starts_with("data:image/jpeg;base64,"));
+
+        let d1 = kubai::build_kubai_drawing("folder", "#5393FF", 18.0, 0.0);
+        let d2 = kubai::build_kubai_drawing("folder", "#5393ff", 18.0, 0.0);
+        assert_eq!(d1.ops.len(), d2.ops.len());
+        assert!(!d1.ops.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dual_tier_thumbnails_and_gc_orphan_and_lru() {
+        let dir = std::env::temp_dir().join(format!("curio_dual_gc_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let thumbs_dir = dir.join("thumbs");
+        let sm_dir = thumbs_dir.join("sm");
+        fs::create_dir_all(&sm_dir).unwrap();
+
+        let src = dir.join("hero.png");
+        write_test_png(&src, 1000, 750);
+        let lg = thumbs_dir.join("a1.jpg");
+        let sm = sm_dir.join("a1.jpg");
+
+        let meta_raw = CurioNative::analyze_image_dual_thumb(
+            src.to_string_lossy().into_owned(),
+            lg.to_string_lossy().into_owned(),
+            sm.to_string_lossy().into_owned(),
+            480,
+            240,
+        );
+        let meta: serde_json::Value = serde_json::from_str(&meta_raw).unwrap();
+        assert_eq!(meta["width"], 1000);
+        assert!(lg.exists() && sm.exists());
+        let (lw, lh) = ImageReader::open(&lg).unwrap().decode().unwrap().dimensions();
+        let (sw, sh) = ImageReader::open(&sm).unwrap().decode().unwrap().dimensions();
+        assert!(lw <= 480 && lh <= 480);
+        assert!(sw <= 240 && sh <= 240);
+
+        // Create orphan files + extra files to trigger both orphan GC and LRU eviction
+        let orphan1 = thumbs_dir.join("dead_id.jpg");
+        let orphan2 = sm_dir.join("dead_id.jpg");
+        let keep2 = thumbs_dir.join("a2.jpg");
+        fs::write(&orphan1, vec![1u8; 4096]).unwrap();
+        fs::write(&orphan2, vec![2u8; 2048]).unwrap();
+        fs::write(&keep2, vec![3u8; 16384]).unwrap();
+
+        let gc_raw = CurioNative::gc_thumbnails(
+            thumbs_dir.to_string_lossy().into_owned(),
+            r#"["a1","a2"]"#.to_owned(),
+            8192,
+        );
+        let report: serde_json::Value = serde_json::from_str(&gc_raw).unwrap();
+        assert_eq!(report["removedOrphans"], 2);
+        assert!(!orphan1.exists() && !orphan2.exists());
+        assert!(report["evictedLru"].as_u64().unwrap() >= 1);
+        assert!(report["totalBytes"].as_u64().unwrap() <= 8192);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

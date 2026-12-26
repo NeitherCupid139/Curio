@@ -1,8 +1,9 @@
 //! Exact 1:1 Rust port of `nsgo-icons-kubai` v0.1.0 (`program.go` + `render.go` + `icon.go`)
 //! rendering directly via NSH's native `nsh_core::prelude::canvas(Drawing)` — zero SVG/XML parsing.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use nsh_core::Color;
 use nsh_core::canvas::{
@@ -11,6 +12,16 @@ use nsh_core::canvas::{
 use nsh_core::prelude::*;
 
 use crate::kubai_data::lookup_program;
+
+#[derive(Hash, PartialEq, Eq)]
+struct DrawingCacheKey {
+    name: String,
+    accent: String,
+    size_tenths: u32,
+}
+
+static REST_DRAWING_CACHE: OnceLock<Mutex<HashMap<DrawingCacheKey, Drawing>>> = OnceLock::new();
+const REST_CACHE_MAX_ENTRIES: usize = 256;
 
 const VIEW_BOX: f32 = 31.0;
 const SHADOW_PAD: f32 = 2.5;
@@ -286,6 +297,29 @@ fn shift_path_y(p: &Path, dy: f32) -> Path {
 /// 1:1 `nsgo-icons-kubai` geometry, tinting, shadow, highlight, clips, and track motion.
 /// `motion_x`: `0.0` at rest, `1.0` at hover peak, `2.0` at rest after way out.
 pub fn build_kubai_drawing(name: &str, accent_hex: &str, size_pts: f32, motion_x: f64) -> Drawing {
+    let is_rest = motion_x <= 1e-6 || motion_x >= 2.0 - 1e-6;
+    if is_rest {
+        let key = DrawingCacheKey {
+            name: name.to_owned(),
+            accent: accent_hex.to_ascii_lowercase(),
+            size_tenths: (size_pts.max(0.0) * 10.0).round() as u32,
+        };
+        let cache = REST_DRAWING_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            return hit.clone();
+        }
+        let built = build_kubai_drawing_uncached(name, accent_hex, size_pts, 0.0);
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= REST_CACHE_MAX_ENTRIES {
+            guard.clear();
+        }
+        guard.insert(key, built.clone());
+        return built;
+    }
+    build_kubai_drawing_uncached(name, accent_hex, size_pts, motion_x)
+}
+
+fn build_kubai_drawing_uncached(name: &str, accent_hex: &str, size_pts: f32, motion_x: f64) -> Drawing {
     let mut drawing = Drawing::default();
     let Some(program) = lookup_program(name) else {
         return drawing;

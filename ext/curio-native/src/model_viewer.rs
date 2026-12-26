@@ -132,12 +132,18 @@ fn load_cached_model(raw_path: &str) -> Result<Arc<ParsedModel>, String> {
 
     let parsed = Arc::new(parse_model_file(Path::new(&path))?);
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    // Keep cache bounded to recent 12 models to avoid unbounded RAM growth.
-    if guard.len() >= 12 {
+    // Keep cache strictly bounded to 2 recent models to prevent multi-hundred-MB CPU buffer retention.
+    if guard.len() >= 2 {
         guard.clear();
     }
     guard.insert(path, Arc::clone(&parsed));
     Ok(parsed)
+}
+
+pub fn clear_model_cache() {
+    if let Some(cache) = MODEL_CACHE.get() {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
 }
 
 pub fn inspect_model_info(raw_path: &str) -> ModelStats {
@@ -341,6 +347,8 @@ fn push_triangle(
     }
 }
 
+const MAX_MODEL_TEX_DIM: u32 = 2048;
+
 fn convert_gltf_image(img: &gltf::image::Data) -> TextureData {
     let w = img.width.max(1);
     let h = img.height.max(1);
@@ -373,6 +381,19 @@ fn convert_gltf_image(img: &gltf::image::Data) -> TextureData {
             vec![255u8; (w * h * 4) as usize]
         }
     };
+    if w > MAX_MODEL_TEX_DIM || h > MAX_MODEL_TEX_DIM {
+        if let Some(buf) = image::RgbaImage::from_raw(w, h, rgba.clone()) {
+            let resized = image::DynamicImage::ImageRgba8(buf)
+                .resize(MAX_MODEL_TEX_DIM, MAX_MODEL_TEX_DIM, image::imageops::FilterType::Triangle)
+                .to_rgba8();
+            let (nw, nh) = resized.dimensions();
+            return TextureData {
+                width: nw,
+                height: nh,
+                rgba: resized.into_raw(),
+            };
+        }
+    }
     TextureData {
         width: w,
         height: h,
@@ -384,7 +405,9 @@ fn parse_gltf(path: &Path) -> Result<ParsedModel, String> {
     let (doc, buffers, images) =
         gltf::import(path).map_err(|e| format!("Failed to load glTF/GLB: {e}"))?;
 
-    let textures: Vec<TextureData> = images.iter().map(convert_gltf_image).collect();
+    // Only decode images actually referenced as base_color_texture to avoid wasting RAM on unused PBR maps.
+    let mut used_tex_remap: HashMap<usize, usize> = HashMap::new();
+    let mut textures: Vec<TextureData> = Vec::new();
     let mut vertices = Vec::new();
     let mut submeshes = Vec::new();
     let mut total_source_vertices = 0u64;
@@ -395,6 +418,9 @@ fn parse_gltf(path: &Path) -> Result<ParsedModel, String> {
         node: gltf::Node<'_>,
         parent_mat: [[f32; 4]; 4],
         buffers: &[gltf::buffer::Data],
+        images: &[gltf::image::Data],
+        used_tex_remap: &mut HashMap<usize, usize>,
+        textures: &mut Vec<TextureData>,
         vertices: &mut Vec<ModelVertex>,
         submeshes: &mut Vec<ParsedSubmesh>,
         total_source_vertices: &mut u64,
@@ -466,9 +492,17 @@ fn parse_gltf(path: &Path) -> Result<ParsedModel, String> {
                 if count > 0 {
                     let mat = prim.material();
                     let pbr = mat.pbr_metallic_roughness();
-                    let tex_idx = pbr
-                        .base_color_texture()
-                        .map(|info| info.texture().source().index());
+                    let tex_idx = pbr.base_color_texture().and_then(|info| {
+                        let raw_idx = info.texture().source().index();
+                        if let Some(&mapped) = used_tex_remap.get(&raw_idx) {
+                            return Some(mapped);
+                        }
+                        let img = images.get(raw_idx)?;
+                        let mapped = textures.len();
+                        textures.push(convert_gltf_image(img));
+                        used_tex_remap.insert(raw_idx, mapped);
+                        Some(mapped)
+                    });
                     submeshes.push(ParsedSubmesh {
                         vertex_offset: start,
                         vertex_count: count,
@@ -486,6 +520,9 @@ fn parse_gltf(path: &Path) -> Result<ParsedModel, String> {
                 child,
                 world,
                 buffers,
+                images,
+                used_tex_remap,
+                textures,
                 vertices,
                 submeshes,
                 total_source_vertices,
@@ -500,6 +537,9 @@ fn parse_gltf(path: &Path) -> Result<ParsedModel, String> {
                 node,
                 mat4_identity(),
                 &buffers,
+                &images,
+                &mut used_tex_remap,
+                &mut textures,
                 &mut vertices,
                 &mut submeshes,
                 &mut total_source_vertices,
@@ -521,6 +561,9 @@ fn parse_gltf(path: &Path) -> Result<ParsedModel, String> {
                 node,
                 mat4_identity(),
                 &buffers,
+                &images,
+                &mut used_tex_remap,
+                &mut textures,
                 &mut vertices,
                 &mut submeshes,
                 &mut total_source_vertices,
@@ -1348,6 +1391,7 @@ impl ModelGpuRenderer {
         self.pending_status_emit = true;
 
         if self.src.trim().is_empty() {
+            self.attachments = None;
             return;
         }
 

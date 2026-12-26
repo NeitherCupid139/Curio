@@ -15,174 +15,121 @@
 //!   curio-cli delete <id>         # Remove item by ID
 //!   curio-cli mcp-config          # Print MCP client JSON snippet
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 
+use curio_native::db;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-fn library_path() -> PathBuf {
+fn library_root() -> PathBuf {
     #[cfg(target_os = "macos")]
     {
         if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home).join("Library/Application Support/Curio/library.json");
+            return PathBuf::from(home).join("Library/Application Support/Curio");
         }
     }
     #[cfg(target_os = "windows")]
     {
         if let Ok(appdata) = std::env::var("APPDATA") {
-            return PathBuf::from(appdata).join("Curio/library.json");
+            return PathBuf::from(appdata).join("Curio");
         }
     }
     if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-        return PathBuf::from(xdg).join("curio/library.json");
+        return PathBuf::from(xdg).join("curio");
     }
     if let Ok(home) = std::env::var("HOME") {
-        return PathBuf::from(home).join(".local/share/curio/library.json");
+        return PathBuf::from(home).join(".local/share/curio");
     }
-    PathBuf::from("library.json")
+    PathBuf::from(".")
 }
 
-fn load_state() -> Value {
-    let p = library_path();
-    fs::read_to_string(&p)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .unwrap_or_else(|| json!({ "schemaVersion": 1, "libraryName": "Curio", "items": [], "folders": [] }))
-}
-
-fn save_state(state: &Value) -> io::Result<()> {
-    let p = library_path();
-    if let Some(parent) = p.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = p.with_extension(format!("json.{}.{}.tmp", std::process::id(), chrono_stamp()));
-    let raw = serde_json::to_string_pretty(state).unwrap_or_else(|_| "{}".to_owned());
-    fs::write(&tmp, raw)?;
-    fs::rename(tmp, p)
-}
-
-fn cmd_stats(state: &Value) -> Value {
-    let items = state["items"].as_array().map(|a| a.len()).unwrap_or(0);
-    let folders = state["folders"].as_array().map(|a| a.len()).unwrap_or(0);
-    let mut tags = BTreeMap::<String, usize>::new();
-    if let Some(arr) = state["items"].as_array() {
-        for it in arr {
-            if let Some(ts) = it["tags"].as_array() {
-                for t in ts {
-                    if let Some(s) = t.as_str() {
-                        *tags.entry(s.to_owned()).or_insert(0) += 1;
-                    }
-                }
-            }
-        }
-    }
+fn cmd_stats(root: &Path) -> Value {
+    let meta = db::load_bootstrap_meta(root).unwrap_or_else(|_| json!({}));
+    let items = meta["stats"]["total"].as_u64().unwrap_or(0);
+    let folders = meta["meta"]["folders"].as_array().map(|a| a.len()).unwrap_or(0);
+    let tags = meta["stats"]["allTags"].as_array().map(|a| a.len()).unwrap_or(0);
     json!({
-        "libraryPath": library_path(),
+        "libraryPath": db::db_path(root),
         "items": items,
         "folders": folders,
-        "tags": tags.len(),
+        "tags": tags,
     })
 }
 
-fn filter_items(state: &Value, query: &str) -> Vec<Value> {
-    let q = query.trim().to_ascii_lowercase();
-    let Some(arr) = state["items"].as_array() else {
-        return Vec::new();
-    };
-    arr.iter()
-        .filter(|it| {
-            if q.is_empty() {
-                return true;
-            }
-            let hay = format!(
-                "{} {} {} {}",
-                it["title"].as_str().unwrap_or(""),
-                it["summary"].as_str().unwrap_or(""),
-                it["note"].as_str().unwrap_or(""),
-                it["tags"]
-                    .as_array()
-                    .map(|ts| ts.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" "))
-                    .unwrap_or_default()
-            )
-            .to_ascii_lowercase();
-            hay.contains(&q)
-        })
-        .cloned()
-        .collect()
-}
-
 fn handle_tool_call(name: &str, args: &Value) -> Value {
-    let mut state = load_state();
+    let root = library_root();
     match name {
-        "curio_stats" => cmd_stats(&state),
+        "curio_stats" => cmd_stats(&root),
         "curio_list" | "curio_search" => {
-            let q = args["query"].as_str().unwrap_or("");
-            json!({ "items": filter_items(&state, q) })
+            let q = args["query"].as_str().unwrap_or("").trim();
+            let req = db::QueryRequest {
+                search: if q.is_empty() { None } else { Some(q.to_owned()) },
+                limit: Some(500),
+                offset: Some(0),
+                ..Default::default()
+            };
+            db::query_items(&root, &req).unwrap_or_else(|_| json!({ "total": 0, "items": [] }))
         }
         "curio_get" => {
             let id = args["id"].as_str().unwrap_or("");
-            let found = state["items"]
-                .as_array()
-                .and_then(|a| a.iter().find(|it| it["id"].as_str() == Some(id)).cloned());
+            let found = db::get_item_by_id(&root, id).ok().flatten();
             json!({ "item": found })
         }
-        "curio_folders" => json!({ "folders": state["folders"] }),
+        "curio_folders" => {
+            let meta = db::load_bootstrap_meta(&root).unwrap_or_else(|_| json!({}));
+            json!({ "folders": meta["meta"]["folders"] })
+        }
         "curio_folder_create" => {
             let fname = args["name"].as_str().unwrap_or("New Folder").trim().to_owned();
             let id = format!("fld_{}", chrono_stamp());
             let folder = json!({ "id": id, "name": fname, "icon": "folder", "color": "#5393FF", "source": "ai" });
-            if let Some(arr) = state["folders"].as_array_mut() {
-                arr.push(folder.clone());
-            } else {
-                state["folders"] = json!([folder.clone()]);
-            }
-            let ok = save_state(&state).is_ok();
+            let meta = db::load_bootstrap_meta(&root).unwrap_or_else(|_| json!({}));
+            let mut folders = meta["meta"]["folders"].as_array().cloned().unwrap_or_default();
+            folders.push(folder.clone());
+            let ok = db::save_meta(&root, &json!({ "folders": folders }).to_string()).is_ok();
             json!({ "ok": ok, "folder": folder })
         }
         "curio_folder_delete" => {
             let id = args["id"].as_str().unwrap_or("");
-            let before = state["folders"].as_array().map(|a| a.len()).unwrap_or(0);
-            if let Some(arr) = state["folders"].as_array_mut() {
-                arr.retain(|f| f["id"].as_str() != Some(id));
-            }
-            if let Some(items) = state["items"].as_array_mut() {
-                for it in items.iter_mut() {
-                    if let Some(fids) = it["folderIds"].as_array_mut() {
-                        fids.retain(|f| f.as_str() != Some(id));
+            let full = db::load_full_state(&root).unwrap_or_else(|_| json!({}));
+            let mut folders = full["state"]["folders"].as_array().cloned().unwrap_or_default();
+            let before = folders.len();
+            folders.retain(|f| f["id"].as_str() != Some(id));
+            let after = folders.len();
+            let _ = db::save_meta(&root, &json!({ "folders": folders }).to_string());
+            if let Some(items) = full["state"]["items"].as_array() {
+                let mut touched = Vec::new();
+                for it in items {
+                    if it["folderIds"]
+                        .as_array()
+                        .is_some_and(|arr| arr.iter().any(|f| f.as_str() == Some(id)))
+                    {
+                        let mut patched = it.clone();
+                        if let Some(fids) = patched["folderIds"].as_array_mut() {
+                            fids.retain(|f| f.as_str() != Some(id));
+                        }
+                        touched.push(patched);
                     }
                 }
+                if !touched.is_empty() {
+                    let _ = db::upsert_items(&root, &Value::Array(touched).to_string());
+                }
             }
-            let after = state["folders"].as_array().map(|a| a.len()).unwrap_or(0);
-            let _ = save_state(&state);
             json!({ "ok": after < before, "removed": before.saturating_sub(after) })
         }
         "curio_tags" => {
-            let mut tags = BTreeMap::<String, usize>::new();
-            if let Some(arr) = state["items"].as_array() {
-                for it in arr {
-                    if let Some(ts) = it["tags"].as_array() {
-                        for t in ts {
-                            if let Some(s) = t.as_str() {
-                                *tags.entry(s.to_owned()).or_insert(0) += 1;
-                            }
-                        }
-                    }
-                }
-            }
+            let tags = db::tag_counts(&root).unwrap_or_default();
             json!({ "tags": tags })
         }
         "curio_delete" => {
             let id = args["id"].as_str().unwrap_or("");
-            let before = state["items"].as_array().map(|a| a.len()).unwrap_or(0);
-            if let Some(arr) = state["items"].as_array_mut() {
-                arr.retain(|it| it["id"].as_str() != Some(id));
+            let existed = db::get_item_by_id(&root, id).ok().flatten().is_some();
+            if existed {
+                let _ = db::delete_items(&root, &json!([id]).to_string());
             }
-            let after = state["items"].as_array().map(|a| a.len()).unwrap_or(0);
-            let _ = save_state(&state);
-            json!({ "ok": after < before, "removed": before.saturating_sub(after) })
+            json!({ "ok": existed, "removed": if existed { 1 } else { 0 } })
         }
         "curio_import" => {
             let src = args["path"].as_str().unwrap_or("").trim();
@@ -198,10 +145,6 @@ fn handle_tool_call(name: &str, args: &Value) -> Value {
                 .map(|e| e.to_string_lossy().to_ascii_lowercase())
                 .unwrap_or_else(|| "png".to_owned());
             let id = format!("ref_cli_{}", chrono_stamp());
-            let root = library_path()
-                .parent()
-                .map(|p| p.to_path_buf())
-                .unwrap_or_else(|| PathBuf::from("."));
             let media_dir = root.join("media");
             if fs::create_dir_all(&media_dir).is_err() {
                 return json!({ "ok": false, "error": "failed to create media dir" });
@@ -248,6 +191,7 @@ fn handle_tool_call(name: &str, args: &Value) -> Value {
                 "filePath": dst_path.to_string_lossy(),
                 "previewUri": uri,
                 "thumbUri": if kind == "image" { uri.clone() } else { String::new() },
+                "thumbSmallUri": "",
                 "sourceUrl": "",
                 "width": 0,
                 "height": 0,
@@ -267,41 +211,30 @@ fn handle_tool_call(name: &str, args: &Value) -> Value {
                 "importMode": "copy",
                 "versions": []
             });
-            if let Some(arr) = state["items"].as_array_mut() {
-                arr.insert(0, item.clone());
-            } else {
-                state["items"] = json!([item.clone()]);
-            }
-            let ok = save_state(&state).is_ok();
+            let ok = db::upsert_items(&root, &json!([item.clone()]).to_string()).is_ok();
             json!({ "ok": ok, "item": item })
         }
         "curio_update" => {
             let id = args["id"].as_str().unwrap_or("");
-            let mut updated: Option<Value> = None;
-            if let Some(arr) = state["items"].as_array_mut() {
-                if let Some(it) = arr.iter_mut().find(|x| x["id"].as_str() == Some(id)) {
-                    for key in ["title", "note", "summary", "reviewStatus"] {
-                        if let Some(v) = args.get(key).and_then(|v| v.as_str()) {
-                            it[key] = json!(v);
-                        }
+            if let Ok(Some(mut it)) = db::get_item_by_id(&root, id) {
+                for key in ["title", "note", "summary", "reviewStatus"] {
+                    if let Some(v) = args.get(key).and_then(|v| v.as_str()) {
+                        it[key] = json!(v);
                     }
-                    for key in ["tags", "folderIds"] {
-                        if let Some(v) = args.get(key).and_then(|v| v.as_array()) {
-                            it[key] = json!(v);
-                        }
-                    }
-                    if let Some(r) = args.get("rating").and_then(|v| v.as_u64()) {
-                        it["rating"] = json!(r.min(5));
-                    }
-                    if let Some(fav) = args.get("favorite").and_then(|v| v.as_bool()) {
-                        it["favorite"] = json!(fav);
-                    }
-                    updated = Some(it.clone());
                 }
-            }
-            if updated.is_some() {
-                let ok = save_state(&state).is_ok();
-                json!({ "ok": ok, "item": updated })
+                for key in ["tags", "folderIds"] {
+                    if let Some(v) = args.get(key).and_then(|v| v.as_array()) {
+                        it[key] = json!(v);
+                    }
+                }
+                if let Some(r) = args.get("rating").and_then(|v| v.as_u64()) {
+                    it["rating"] = json!(r.min(5));
+                }
+                if let Some(fav) = args.get("favorite").and_then(|v| v.as_bool()) {
+                    it["favorite"] = json!(fav);
+                }
+                let ok = db::upsert_items(&root, &json!([it.clone()]).to_string()).is_ok();
+                json!({ "ok": ok, "item": it })
             } else {
                 json!({ "ok": false, "error": format!("item not found: {id}") })
             }
@@ -430,12 +363,12 @@ fn main() {
     let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("help");
     match cmd {
         "mcp" => run_mcp_stdio(),
-        "stats" => println!("{}", serde_json::to_string_pretty(&cmd_stats(&load_state())).unwrap()),
+        "stats" => println!("{}", serde_json::to_string_pretty(&cmd_stats(&library_root())).unwrap()),
         "list" | "search" => {
             let q = args.get(2).map(|s| s.as_str()).unwrap_or("");
             println!(
                 "{}",
-                serde_json::to_string_pretty(&json!({ "items": filter_items(&load_state(), q) })).unwrap()
+                serde_json::to_string_pretty(&handle_tool_call("curio_search", &json!({ "query": q }))).unwrap()
             );
         }
         "get" => {
@@ -468,6 +401,18 @@ fn main() {
         "delete" => {
             let id = args.get(2).map(|s| s.as_str()).unwrap_or("");
             println!("{}", serde_json::to_string_pretty(&handle_tool_call("curio_delete", &json!({ "id": id }))).unwrap());
+        }
+        "compact-thumbs" => {
+            let max_dim = args
+                .get(2)
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(480);
+            let thumbs_dir = library_root().join("thumbs");
+            let raw = curio_native::CurioNative::recompress_oversized_thumbnails(
+                thumbs_dir.to_string_lossy().into_owned(),
+                max_dim,
+            );
+            println!("{raw}");
         }
         "mcp-config" => {
             let exe = std::env::current_exe()
