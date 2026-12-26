@@ -624,6 +624,30 @@ impl CurioNative {
             };
             for entry in entries.flatten() {
                 let p = entry.path();
+                if p.is_dir() {
+                    // Reclaim legacy Go-era cache subdirectories (e.g. pdf-pages/, model-frames/) inside thumbs/.
+                    if dir == root && p.file_name().and_then(|s| s.to_str()) != Some("sm") {
+                        fn count_files(d: &Path) -> u64 {
+                            let mut n = 0u64;
+                            if let Ok(rd) = fs::read_dir(d) {
+                                for e in rd.flatten() {
+                                    let ep = e.path();
+                                    if ep.is_dir() {
+                                        n += count_files(&ep);
+                                    } else if ep.is_file() {
+                                        n += 1;
+                                    }
+                                }
+                            }
+                            n
+                        }
+                        let sub_files = count_files(&p);
+                        if fs::remove_dir_all(&p).is_ok() {
+                            removed_orphans += sub_files;
+                        }
+                    }
+                    continue;
+                }
                 if !p.is_file() {
                     continue;
                 }
@@ -804,27 +828,32 @@ impl CurioNative {
         .unwrap_or_default()
     }
 
-    /// Removes all cached thumbnail files inside `<thumbs_dir>` and `<thumbs_dir>/sm` (originals in `media/` untouched).
+    /// Removes all cached thumbnail files inside `<thumbs_dir>` (including `sm/` and legacy subdirs; `media/` untouched).
     pub fn clear_thumbnail_cache(thumbs_dir: String) -> String {
         let root = Path::new(&thumbs_dir);
         let mut removed_files = 0u64;
         let mut freed_bytes = 0u64;
-        for dir in [root.to_path_buf(), root.join("sm")] {
-            let Ok(entries) = fs::read_dir(&dir) else {
-                continue;
+        fn clear_dir_recursive(dir: &Path, is_root: bool, removed: &mut u64, freed: &mut u64) {
+            let Ok(entries) = fs::read_dir(dir) else {
+                return;
             };
             for entry in entries.flatten() {
                 let p = entry.path();
-                if !p.is_file() {
-                    continue;
-                }
-                let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                if fs::remove_file(&p).is_ok() {
-                    removed_files += 1;
-                    freed_bytes = freed_bytes.saturating_add(len);
+                if p.is_dir() {
+                    clear_dir_recursive(&p, false, removed, freed);
+                    if !is_root && p.file_name().and_then(|s| s.to_str()) != Some("sm") {
+                        let _ = fs::remove_dir(&p);
+                    }
+                } else if p.is_file() {
+                    let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    if fs::remove_file(&p).is_ok() {
+                        *removed += 1;
+                        *freed = freed.saturating_add(len);
+                    }
                 }
             }
         }
+        clear_dir_recursive(root, true, &mut removed_files, &mut freed_bytes);
         serde_json::json!({
             "removedFiles": removed_files,
             "freedBytes": freed_bytes,
@@ -1745,12 +1774,16 @@ mod tests {
         assert!(lw <= 480 && lh <= 480);
         assert!(sw <= 240 && sh <= 240);
 
-        // Create orphan files + extra files to trigger both orphan GC and LRU eviction
+        // Create orphan files + legacy subdirectory + extra files to trigger orphan GC and LRU eviction
         let orphan1 = thumbs_dir.join("dead_id.jpg");
         let orphan2 = sm_dir.join("dead_id.jpg");
+        let legacy_pdf_dir = thumbs_dir.join("pdf-pages");
+        fs::create_dir_all(&legacy_pdf_dir).unwrap();
+        let legacy_pdf = legacy_pdf_dir.join("old-p0-1800.png");
         let keep2 = thumbs_dir.join("a2.jpg");
         fs::write(&orphan1, vec![1u8; 4096]).unwrap();
         fs::write(&orphan2, vec![2u8; 2048]).unwrap();
+        fs::write(&legacy_pdf, vec![4u8; 4096]).unwrap();
         fs::write(&keep2, vec![3u8; 16384]).unwrap();
 
         let gc_raw = CurioNative::gc_thumbnails(
@@ -1759,8 +1792,8 @@ mod tests {
             8192,
         );
         let report: serde_json::Value = serde_json::from_str(&gc_raw).unwrap();
-        assert_eq!(report["removedOrphans"], 2);
-        assert!(!orphan1.exists() && !orphan2.exists());
+        assert_eq!(report["removedOrphans"], 3);
+        assert!(!orphan1.exists() && !orphan2.exists() && !legacy_pdf_dir.exists());
         assert!(report["evictedLru"].as_u64().unwrap() >= 1);
         assert!(report["totalBytes"].as_u64().unwrap() <= 8192);
 
