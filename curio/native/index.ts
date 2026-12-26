@@ -7,9 +7,10 @@ import { FileDialog, openPath, revealPath } from "nsh/desktop";
 import fs from "fs/promises";
 import { CurioNative } from "curio-native";
 import { appVersion } from "./updater";
+import { mainWindowHidden } from "./window-state";
 import type { BackupConfig, BackupSnapshot, ReferenceItem } from "../types";
 
-export { loadLocaleDict, providerIconUri } from "./assets";
+export { loadLocaleDict, loadLocaleDictObj, providerIconUri } from "./assets";
 export { appVersion, checkForUpdates, installUpdate } from "./updater";
 export { classifyItemVLM, listVLMModels, testVLMConnection } from "./vlm";
 
@@ -42,7 +43,11 @@ export const ModelViewport = gpuView<ModelGpuProps, { status: ModelViewportStatu
 const ROOT_DIR = CurioNative.appDataDir() || ".";
 const MEDIA_DIR = `${ROOT_DIR}/media`;
 const THUMB_DIR = `${ROOT_DIR}/thumbs`;
+const THUMB_SM_DIR = `${THUMB_DIR}/sm`;
 const LIB_PATH = `${ROOT_DIR}/library.json`;
+const THUMB_MAX_DIM = 480;
+const THUMB_SM_DIM = 240;
+const THUMB_LRU_MAX_BYTES = 256 * 1024 * 1024; // 256 MB disk LRU cap for 10,000+ asset libraries
 
 CurioNative.startLibraryWatcher(ROOT_DIR);
 
@@ -119,25 +124,181 @@ export async function waitLibraryVersion(since: number, timeoutMs = 15000): Prom
   while (Date.now() - started < timeoutMs) {
     const cur = CurioNative.libraryVersion();
     if (cur > since) return cur;
-    await new Promise((r) => setTimeout(r, 350));
+    const stepMs = mainWindowHidden() ? 4000 : 1500;
+    await new Promise((r) => setTimeout(r, stepMs));
   }
   return CurioNative.libraryVersion();
 }
 
-export async function loadLibrary(): Promise<string> {
-  const raw = CurioNative.readFileText(LIB_PATH);
-  if (!raw || !raw.trim()) {
-    return JSON.stringify({ exists: false, state: null });
+export function ensureItemThumbnail(srcPath: string, itemId: string, maxDim = THUMB_MAX_DIM): string {
+  const pair = ensureItemDualThumbnails(srcPath, itemId, maxDim, THUMB_SM_DIM);
+  return pair.thumbUri;
+}
+
+export function ensureItemDualThumbnails(
+  srcPath: string,
+  itemId: string,
+  lgDim = THUMB_MAX_DIM,
+  smDim = THUMB_SM_DIM,
+): { thumbUri: string; thumbSmallUri: string } {
+  const clean = stripFileUrl(srcPath);
+  if (!clean || !itemId) return { thumbUri: "", thumbSmallUri: "" };
+  const ext = extOf(clean);
+  if (ext === "svg" || ext === "gif") {
+    const u = fileUrl(clean);
+    return { thumbUri: u, thumbSmallUri: u };
   }
-  return `{"exists":true,"state":${raw}}`;
+  const lgDst = `${THUMB_DIR}/${itemId}.jpg`;
+  const smDst = `${THUMB_SM_DIR}/${itemId}.jpg`;
+  try {
+    const raw = CurioNative.ensureDualThumbnails(clean, lgDst, smDst, lgDim, smDim);
+    const parsed = JSON.parse(raw || "{}") as { thumbPath?: string; thumbSmallPath?: string };
+    return {
+      thumbUri: parsed.thumbPath ? fileUrl(parsed.thumbPath) : "",
+      thumbSmallUri: parsed.thumbSmallPath ? fileUrl(parsed.thumbSmallPath) : "",
+    };
+  } catch {
+    return { thumbUri: "", thumbSmallUri: "" };
+  }
+}
+
+export function gcThumbnails(validIds: string[], maxBytes = THUMB_LRU_MAX_BYTES): {
+  removedOrphans: number;
+  evictedLru: number;
+  totalBytes: number;
+  remainingFiles: number;
+} {
+  try {
+    const raw = CurioNative.gcThumbnails(THUMB_DIR, JSON.stringify(validIds), maxBytes);
+    return JSON.parse(raw || "{}") as {
+      removedOrphans: number;
+      evictedLru: number;
+      totalBytes: number;
+      remainingFiles: number;
+    };
+  } catch {
+    return { removedOrphans: 0, evictedLru: 0, totalBytes: 0, remainingFiles: 0 };
+  }
+}
+
+export function getThumbCacheStats(): {
+  totalBytes: number;
+  lgBytes: number;
+  smBytes: number;
+  lgFiles: number;
+  smFiles: number;
+  oversizedLgFiles: number;
+} {
+  try {
+    const raw = CurioNative.getThumbnailCacheStats(THUMB_DIR);
+    return JSON.parse(raw || "{}") as {
+      totalBytes: number;
+      lgBytes: number;
+      smBytes: number;
+      lgFiles: number;
+      smFiles: number;
+      oversizedLgFiles: number;
+    };
+  } catch {
+    return { totalBytes: 0, lgBytes: 0, smBytes: 0, lgFiles: 0, smFiles: 0, oversizedLgFiles: 0 };
+  }
+}
+
+export function recompressOversizedThumbs(maxDim = THUMB_MAX_DIM): {
+  checked: number;
+  recompressed: number;
+  beforeBytes: number;
+  afterBytes: number;
+  savedBytes: number;
+} {
+  try {
+    const raw = CurioNative.recompressOversizedThumbnails(THUMB_DIR, maxDim);
+    return JSON.parse(raw || "{}") as {
+      checked: number;
+      recompressed: number;
+      beforeBytes: number;
+      afterBytes: number;
+      savedBytes: number;
+    };
+  } catch {
+    return { checked: 0, recompressed: 0, beforeBytes: 0, afterBytes: 0, savedBytes: 0 };
+  }
+}
+
+export function clearThumbCache(): { removedFiles: number; freedBytes: number } {
+  try {
+    const raw = CurioNative.clearThumbnailCache(THUMB_DIR);
+    return JSON.parse(raw || "{}") as { removedFiles: number; freedBytes: number };
+  } catch {
+    return { removedFiles: 0, freedBytes: 0 };
+  }
+}
+
+export function clearModelCache(): void {
+  CurioNative.clearModelCache();
+}
+
+export async function loadLibrary(): Promise<string> {
+  return CurioNative.dbLoadState(ROOT_DIR);
+}
+
+export async function loadLibraryMeta(): Promise<string> {
+  return CurioNative.dbLoadMeta(ROOT_DIR);
 }
 
 export async function saveLibrary(stateJson: string): Promise<string> {
-  const ok = CurioNative.writeFileAtomic(LIB_PATH, stateJson);
-  if (!ok) {
-    throw new Error("Failed to write library.json atomically");
+  const ver = CurioNative.dbReplaceState(ROOT_DIR, stateJson);
+  if (!ver) {
+    throw new Error("Failed to save library to SQLite");
   }
   return JSON.stringify({ ok: true, version: CurioNative.libraryVersion() });
+}
+
+export async function saveLibraryMeta(metaJson: string): Promise<number> {
+  return CurioNative.dbSaveMeta(ROOT_DIR, metaJson);
+}
+
+export async function upsertLibraryItems(itemsJson: string): Promise<number> {
+  return CurioNative.dbUpsertItems(ROOT_DIR, itemsJson);
+}
+
+export async function deleteLibraryItems(idsJson: string): Promise<number> {
+  return CurioNative.dbDeleteItems(ROOT_DIR, idsJson);
+}
+
+export function searchLibraryIds(query: string): string[] {
+  if (!query || !query.trim()) return [];
+  try {
+    const raw = CurioNative.dbSearchIds(ROOT_DIR, query);
+    const parsed = JSON.parse(raw || "[]");
+    return Array.isArray(parsed) ? (parsed as string[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function queryLibraryPage(req: {
+  nav?: string;
+  search?: string;
+  format?: string;
+  aspect?: string;
+  minRating?: number;
+  tag?: string;
+  colorHex?: string;
+  sortBy?: string;
+  limit?: number;
+  offset?: number;
+}): { total: number; items: ReferenceItem[] } {
+  try {
+    const raw = CurioNative.dbQueryItems(ROOT_DIR, JSON.stringify(req));
+    const parsed = JSON.parse(raw || "{}") as { total?: number; items?: ReferenceItem[] };
+    return {
+      total: Number(parsed.total ?? 0),
+      items: Array.isArray(parsed.items) ? parsed.items : [],
+    };
+  } catch {
+    return { total: 0, items: [] };
+  }
 }
 
 export async function openExternalURL(url: string): Promise<void> {
@@ -220,21 +381,31 @@ async function importSinglePath(
   let sha256 = "";
   let sizeBytes = 0;
   let thumbPath = kind === "image" ? filePath : "";
+  let thumbSmallPath = "";
 
   if (kind === "image") {
     try {
-      const meta = JSON.parse(CurioNative.analyzeImage(filePath)) as {
+      const isVectorOrAnim = ext === "svg" || ext === "gif";
+      const wantLg = isVectorOrAnim ? "" : `${THUMB_DIR}/${id}.jpg`;
+      const wantSm = isVectorOrAnim ? "" : `${THUMB_SM_DIR}/${id}.jpg`;
+      const meta = JSON.parse(
+        CurioNative.analyzeImageDualThumb(filePath, wantLg, wantSm, THUMB_MAX_DIM, THUMB_SM_DIM),
+      ) as {
         width: number;
         height: number;
         palette: string[];
         sha256: string;
         sizeBytes: number;
+        thumbPath?: string;
+        thumbSmallPath?: string;
       };
       width = meta.width;
       height = meta.height;
       palette = meta.palette ?? [];
       sha256 = meta.sha256 ?? "";
       sizeBytes = meta.sizeBytes ?? 0;
+      if (meta.thumbPath) thumbPath = meta.thumbPath;
+      if (meta.thumbSmallPath) thumbSmallPath = meta.thumbSmallPath;
     } catch {
       sha256 = CurioNative.hashFile(filePath);
     }
@@ -250,11 +421,19 @@ async function importSinglePath(
       const candidate = `${THUMB_DIR}/${id}.jpg`;
       if (CurioNative.extractVideoThumbnail(filePath, candidate)) {
         thumbPath = candidate;
+        const smCandidate = `${THUMB_SM_DIR}/${id}.jpg`;
+        if (CurioNative.ensureThumbnail(candidate, smCandidate, THUMB_SM_DIM)) {
+          thumbSmallPath = smCandidate;
+        }
       }
     } else if (kind === "figma") {
       const candidate = `${THUMB_DIR}/${id}.png`;
       if (CurioNative.extractFigThumbnail(filePath, candidate)) {
         thumbPath = candidate;
+        const smCandidate = `${THUMB_SM_DIR}/${id}.jpg`;
+        if (CurioNative.ensureThumbnail(candidate, smCandidate, THUMB_SM_DIM)) {
+          thumbSmallPath = smCandidate;
+        }
       }
     }
   }
@@ -268,6 +447,7 @@ async function importSinglePath(
     filePath,
     previewUri: fileUrl(filePath),
     thumbUri: thumbPath ? fileUrl(thumbPath) : "",
+    thumbSmallUri: thumbSmallPath ? fileUrl(thumbSmallPath) : "",
     sourceUrl: "",
     width,
     height,
@@ -657,13 +837,27 @@ export async function runImageTool(itemJsonOrReqJson: string, reqJson?: string):
   const outFormat = outExt.toUpperCase();
   const nowIso = new Date().toISOString();
   const uri = fileUrl(proc.path);
+  let thumbUri = uri;
+  let thumbSmallUri = uri;
 
   let sha256 = "";
   let palette = item.colors;
   try {
-    const meta = JSON.parse(CurioNative.analyzeImage(proc.path)) as { palette?: string[]; sha256?: string };
+    const isVectorOrAnim = outExt === "svg" || outExt === "gif";
+    const wantLg = isVectorOrAnim ? "" : `${THUMB_DIR}/${newId}.jpg`;
+    const wantSm = isVectorOrAnim ? "" : `${THUMB_SM_DIR}/${newId}.jpg`;
+    const meta = JSON.parse(
+      CurioNative.analyzeImageDualThumb(proc.path, wantLg, wantSm, THUMB_MAX_DIM, THUMB_SM_DIM),
+    ) as {
+      palette?: string[];
+      sha256?: string;
+      thumbPath?: string;
+      thumbSmallPath?: string;
+    };
     sha256 = meta.sha256 ?? "";
     if (Array.isArray(meta.palette) && meta.palette.length > 0) palette = meta.palette;
+    if (meta.thumbPath) thumbUri = fileUrl(meta.thumbPath);
+    if (meta.thumbSmallPath) thumbSmallUri = fileUrl(meta.thumbSmallPath);
   } catch {
     sha256 = CurioNative.hashFile(proc.path);
   }
@@ -677,7 +871,8 @@ export async function runImageTool(itemJsonOrReqJson: string, reqJson?: string):
       mimeType: `image/${outExt === "jpg" ? "jpeg" : outExt}`,
       filePath: proc.path,
       previewUri: uri,
-      thumbUri: uri,
+      thumbUri,
+      thumbSmallUri,
       width: outW,
       height: outH,
       sizeBytes: afterBytes,
@@ -690,7 +885,8 @@ export async function runImageTool(itemJsonOrReqJson: string, reqJson?: string):
       outputMode,
       filePath: proc.path,
       previewUri: uri,
-      thumbUri: uri,
+      thumbUri,
+      thumbSmallUri,
       format: outFormat,
       width: outW,
       height: outH,
@@ -715,7 +911,8 @@ export async function runImageTool(itemJsonOrReqJson: string, reqJson?: string):
     outputMode,
     filePath: proc.path,
     previewUri: uri,
-    thumbUri: uri,
+    thumbUri,
+    thumbSmallUri,
     format: outFormat,
     mimeType: `image/${outExt === "jpg" ? "jpeg" : outExt}`,
     sha256,
@@ -835,6 +1032,9 @@ export async function runCloudBackup(backupRoot: string, cfgJson?: string): Prom
   const backupsDir = `${cleanRoot}/CurioBackups`;
   const target = `${backupsDir}/${stamp}`;
 
+  // Checkpoint SQLite WAL and refresh compatible library.json snapshot before backup copy.
+  CurioNative.dbCheckpointExport(ROOT_DIR, LIB_PATH);
+
   let itemCount = 0;
   let folderCount = 0;
   let totalBytes = 0;
@@ -852,10 +1052,12 @@ export async function runCloudBackup(backupRoot: string, cfgJson?: string): Prom
 
   let copied = 0;
   if (cfg.includeMedia === false) {
-    if (!CurioNative.copyFile(LIB_PATH, `${target}/library.json`)) {
-      throw new Error("Failed to copy library.json to backup folder");
+    const dbCopied = CurioNative.copyFile(`${ROOT_DIR}/library.db`, `${target}/library.db`);
+    const jsonCopied = CurioNative.copyFile(LIB_PATH, `${target}/library.json`);
+    if (!dbCopied && !jsonCopied) {
+      throw new Error("Failed to copy library database to backup folder");
     }
-    copied = 1;
+    copied = (dbCopied ? 1 : 0) + (jsonCopied ? 1 : 0);
   } else {
     copied = CurioNative.copyDir(ROOT_DIR, target);
     if (copied <= 0) {
@@ -907,18 +1109,29 @@ export async function restoreCloudBackup(targetPath: string, snapshotId?: string
   const cleanTarget = stripFileUrl(targetPath).replace(/[\\/]+$/, "");
   const src = snapshotId ? `${cleanTarget}/CurioBackups/${snapshotId}` : cleanTarget;
   if (!src) throw new Error("Empty snapshot path");
+  const hasDbInSnap = await fs.exists(`${src}/library.db`).catch(() => false);
   const copied = CurioNative.copyDir(src, ROOT_DIR);
   if (copied <= 0) {
     throw new Error("Failed to restore files from backup snapshot");
   }
+  // If restoring a legacy JSON-only snapshot, import it into SQLite so library.db stays authoritative.
+  if (!hasDbInSnap) {
+    const legacyRaw = CurioNative.readFileText(LIB_PATH);
+    if (legacyRaw) {
+      CurioNative.dbReplaceState(ROOT_DIR, legacyRaw);
+    }
+  }
   let itemCount = 0;
   let folderCount = 0;
   try {
-    const libRaw = CurioNative.readFileText(LIB_PATH);
-    if (libRaw) {
-      const st = JSON.parse(libRaw) as { items?: unknown[]; folders?: unknown[] };
-      itemCount = Array.isArray(st.items) ? st.items.length : 0;
-      folderCount = Array.isArray(st.folders) ? st.folders.length : 0;
+    const metaRaw = CurioNative.dbLoadMeta(ROOT_DIR);
+    if (metaRaw) {
+      const parsed = JSON.parse(metaRaw) as {
+        meta?: { folders?: unknown[] };
+        stats?: { total?: number };
+      };
+      itemCount = Number(parsed.stats?.total ?? 0);
+      folderCount = Array.isArray(parsed.meta?.folders) ? parsed.meta.folders.length : 0;
     }
   } catch {}
   return JSON.stringify({

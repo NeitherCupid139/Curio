@@ -7,6 +7,11 @@ import {
   captureRegion,
   classifyItemVLM,
   cleanupDuplicateFiles,
+  clearThumbCache,
+  deleteLibraryItems,
+  ensureItemDualThumbnails,
+  gcThumbnails,
+  getThumbCacheStats,
   importClipboardImage,
   importDataURI,
   importFromPaths,
@@ -15,15 +20,21 @@ import {
   libraryVersion,
   listVLMModels,
   loadLibrary,
+  loadLibraryMeta,
   pickAndImportFiles,
   pickAndImportFolder,
+  queryLibraryPage,
+  recompressOversizedThumbs,
   renameManagedFile,
   restoreCloudBackup,
   revealInFinder,
   runCloudBackup,
   runImageTool,
   saveLibrary,
+  saveLibraryMeta,
+  searchLibraryIds,
   testVLMConnection,
+  upsertLibraryItems,
   waitLibraryVersion,
 } from "./native";
 import { toastManager } from "../components/ui/toast";
@@ -314,6 +325,8 @@ function normalizeItem(it: ReferenceItem): ReferenceItem {
     mimeType: it.mimeType ?? "",
     filePath: it.filePath ?? "",
     previewUri: it.previewUri ?? "",
+    thumbUri: it.thumbUri ?? "",
+    thumbSmallUri: it.thumbSmallUri ?? "",
     tags: Array.isArray(it.tags) ? it.tags : [],
     suggestedTags: Array.isArray(it.suggestedTags) ? it.suggestedTags : [],
     folderIds: Array.isArray(it.folderIds) ? it.folderIds : [],
@@ -321,6 +334,19 @@ function normalizeItem(it: ReferenceItem): ReferenceItem {
     favorite: Boolean(it.favorite),
     versions: Array.isArray(it.versions) ? it.versions : [],
   };
+}
+
+const LARGE_LIBRARY_THRESHOLD = 5000;
+const PAGED_PAGE_SIZE = 120;
+const PAGED_INITIAL_WINDOW = 240;
+const PAGED_MAX_WINDOW = 360;
+const DEFAULT_THUMB_CACHE_MAX_MB = 256;
+
+export function pickThumbUri(item: ReferenceItem, tier: "sm" | "lg"): string {
+  if (tier === "sm") {
+    return item.thumbSmallUri || item.thumbUri || (item.kind === "image" ? item.previewUri : "");
+  }
+  return item.thumbUri || item.thumbSmallUri || (item.kind === "image" ? item.previewUri : "");
 }
 
 export function createCurioStore() {
@@ -418,12 +444,31 @@ export function createCurioStore() {
   let hydrated = false;
   let lastKnownLibVersion = Number(libraryVersion()) || 0;
   let detailOpenAnimPending = false;
+  // SQLite 增量落盘脏追踪：单条改动仅 upsert 对应行，不再全量序列化整个素材库
+  const dirtyItemIds = new Set<string>();
+  const deletedItemIds = new Set<string>();
+  let metaDirty = false;
+  let fullReplaceDirty = false;
+  const pagedMode = signal(false);
+  const pagedTotal = signal(0);
+  const pagedOffset = signal(0);
+  const pagedLoading = signal(false);
+  const thumbCacheMaxMb = signal(DEFAULT_THUMB_CACHE_MAX_MB);
+  const rebuildingThumbs = signal(false);
+  const pagedStats = signal<{
+    total: number;
+    uncategorized: number;
+    untagged: number;
+    pending: number;
+    duplicates: number;
+    folderCounts: Record<string, number>;
+    allTags: string[];
+  } | null>(null);
 
-  const snapshotState = (): LibraryState => ({
+  const snapshotMeta = () => ({
     schemaVersion: 1,
     libraryName: libraryName(),
     libraryRoot: libRoot(),
-    items: items(),
     folders: folders(),
     vlm: vlmConfig(),
     backup: backupConfig(),
@@ -433,31 +478,318 @@ export function createCurioStore() {
     onboardingCompleted: onboardingCompleted(),
     cardMinimal: cardMinimal(),
     layoutMode: layoutMode(),
+    thumbCacheMaxMb: thumbCacheMaxMb(),
   });
 
-  const schedulePersist = () => {
+  const snapshotState = (): LibraryState => ({
+    ...snapshotMeta(),
+    items: items(),
+  });
+
+  const flushPendingWrites = async () => {
+    if (saveTimer) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+    }
+    const doFull = fullReplaceDirty;
+    const doMeta = metaDirty;
+    const upIds = Array.from(dirtyItemIds);
+    const delIds = Array.from(deletedItemIds);
+    fullReplaceDirty = false;
+    metaDirty = false;
+    dirtyItemIds.clear();
+    deletedItemIds.clear();
+    if (!doFull && !doMeta && upIds.length === 0 && delIds.length === 0) return;
+
+    savingInFlight = true;
+    try {
+      if (doFull) {
+        await saveLibrary(JSON.stringify(snapshotState()));
+      } else {
+        if (doMeta) {
+          await saveLibraryMeta(JSON.stringify(snapshotMeta()));
+        }
+        if (delIds.length > 0) {
+          await deleteLibraryItems(JSON.stringify(delIds));
+        }
+        if (upIds.length > 0) {
+          const map = itemsById();
+          const batch: ReferenceItem[] = [];
+          for (const id of upIds) {
+            const it = map.get(id);
+            if (it) batch.push(it);
+          }
+          if (batch.length > 0) {
+            await upsertLibraryItems(JSON.stringify(batch));
+          }
+        }
+      }
+      try {
+        lastKnownLibVersion = Number(libraryVersion()) || lastKnownLibVersion;
+      } catch {}
+    } catch {
+      // 静默忽略非原生预览环境落盘异常
+    } finally {
+      savingInFlight = false;
+    }
+  };
+
+  const schedulePersist = (opts?: { full?: boolean; meta?: boolean; upsertIds?: string[]; deleteIds?: string[] }) => {
+    if (!opts) {
+      metaDirty = true;
+    } else {
+      if (opts.full) fullReplaceDirty = true;
+      if (opts.meta) metaDirty = true;
+      if (opts.upsertIds) {
+        for (const id of opts.upsertIds) {
+          deletedItemIds.delete(id);
+          dirtyItemIds.add(id);
+        }
+      }
+      if (opts.deleteIds) {
+        for (const id of opts.deleteIds) {
+          dirtyItemIds.delete(id);
+          deletedItemIds.add(id);
+        }
+      }
+    }
     if (saveTimer) clearTimeout(saveTimer);
     saveTimer = setTimeout(() => {
       saveTimer = null;
-      savingInFlight = true;
-      void saveLibrary(JSON.stringify(snapshotState()))
-        .then(() => {
-          try {
-            lastKnownLibVersion = Number(libraryVersion()) || lastKnownLibVersion;
-          } catch {}
-        })
-        .catch(() => {
-          // 静默忽略非原生预览环境落盘异常
-        })
-        .finally(() => {
-          savingInFlight = false;
-        });
-    }, 600);
+      void flushPendingWrites();
+    }, 350);
   };
 
-  // 启动时加载本地库与主屏尺寸（过滤旧版内置种子素材与默认文件夹）
-  void loadLibrary()
-    .then((raw) => {
+  const runThumbMaintenance = (list: ReferenceItem[]) => {
+    const validIds: string[] = [];
+    for (const it of list) {
+      validIds.push(it.id);
+      for (const v of it.versions ?? []) {
+        if (v.id) {
+          validIds.push(v.id);
+          validIds.push(`${it.id}_${v.id}`);
+        }
+      }
+    }
+    const maxBytes = Math.max(64, thumbCacheMaxMb()) * 1024 * 1024;
+    return gcThumbnails(pagedMode() ? [] : validIds, maxBytes);
+  };
+
+  const setThumbCacheMaxMb = (mb: number) => {
+    const clamped = Math.max(64, Math.min(2048, Math.round(mb)));
+    thumbCacheMaxMb.set(clamped);
+    schedulePersist({ meta: true });
+    runThumbMaintenance(items());
+  };
+
+  const runThumbGcNow = () => {
+    const report = runThumbMaintenance(items());
+    toastManager.add({
+      title: t("settings.library.cacheCleanedToast", {
+        orphans: report.removedOrphans,
+        evicted: report.evictedLru,
+      }),
+      type: "success",
+    });
+    return report;
+  };
+
+  const compactOversizedThumbsNow = () => {
+    const rep = recompressOversizedThumbs(480);
+    toastManager.add({
+      title:
+        rep.recompressed > 0
+          ? t("settings.library.cacheCompactedToast", {
+              count: rep.recompressed,
+              saved: formatBytes(rep.savedBytes),
+            })
+          : t("settings.library.cacheAlreadyCompact"),
+      type: rep.recompressed > 0 ? "success" : "info",
+    });
+    return rep;
+  };
+
+  const rebuildAllThumbnails = async () => {
+    if (rebuildingThumbs()) return;
+    rebuildingThumbs.set(true);
+    try {
+      clearThumbCache();
+      const targetItems = items().filter((it) => {
+        if (it.kind !== "image" || !it.filePath) return false;
+        const ext = it.filePath.split(".").pop()?.toLowerCase() ?? "";
+        return ext !== "svg" && ext !== "gif";
+      });
+      const updates = new Map<string, { thumbUri: string; thumbSmallUri: string }>();
+      for (const it of targetItems) {
+        const pair = ensureItemDualThumbnails(it.filePath, it.id);
+        if (pair.thumbUri || pair.thumbSmallUri) {
+          updates.set(it.id, {
+            thumbUri: pair.thumbUri || it.thumbUri || "",
+            thumbSmallUri: pair.thumbSmallUri || it.thumbSmallUri || "",
+          });
+        }
+        await sleepMs(16);
+      }
+      if (updates.size > 0) {
+        items.update((list) =>
+          list.map((it) => {
+            const next = updates.get(it.id);
+            return next ? { ...it, thumbUri: next.thumbUri, thumbSmallUri: next.thumbSmallUri } : it;
+          }),
+        );
+        schedulePersist({ upsertIds: Array.from(updates.keys()) });
+      }
+      toastManager.add({
+        title: t("settings.library.cacheRebuiltToast", { count: updates.size }),
+        type: "success",
+      });
+    } finally {
+      rebuildingThumbs.set(false);
+    }
+  };
+
+  const hydrateMetaFields = (st: Partial<LibraryState>) => {
+    const rawMode = st.colorScheme;
+    if (rawMode === "system" || rawMode === "light" || rawMode === "dark") {
+      applyColorSchemeMode(rawMode);
+    }
+    if (st.themeId) applyThemeId(st.themeId);
+    if (st.locale) applyLocale(st.locale);
+    if (st.backup) backupConfig.set(normalizeBackupConfig(st.backup));
+    if (st.vlm) vlmConfig.set(normalizeVLMConfig(st.vlm));
+    if (st.libraryName) libraryName.set(st.libraryName);
+    if (st.libraryRoot) libRoot.set(st.libraryRoot);
+    if (typeof st.cardMinimal === "boolean") cardMinimal.set(st.cardMinimal);
+    if (st.layoutMode === "masonry" || st.layoutMode === "grid" || st.layoutMode === "list") {
+      layoutMode.set(st.layoutMode);
+    }
+    if (typeof st.thumbCacheMaxMb === "number" && st.thumbCacheMaxMb >= 64) {
+      thumbCacheMaxMb.set(Math.min(2048, Math.round(st.thumbCacheMaxMb)));
+    }
+  };
+
+  const buildPagedQuery = (limit: number, offset: number) => {
+    const f = filters();
+    return {
+      nav: activeNav(),
+      search: debouncedSearchQuery(),
+      format: f.format,
+      aspect: f.aspect,
+      minRating: f.minRating,
+      tag: f.tag,
+      colorHex: f.colorHex,
+      sortBy: sortBy(),
+      limit,
+      offset,
+    };
+  };
+
+  const refreshPagedWindow = () => {
+    if (!pagedMode()) return;
+    const res = queryLibraryPage(buildPagedQuery(PAGED_INITIAL_WINDOW, 0));
+    pagedOffset.set(0);
+    pagedTotal.set(res.total);
+    items.set(res.items.map(normalizeItem));
+  };
+
+  const pagedHasMore = computed(() => pagedMode() && pagedOffset() + items().length < pagedTotal());
+
+  // 触底按 offset 增量续页，并在超出 PAGED_MAX_WINDOW 时自动回收顶部离屏页
+  const loadMorePagedWindow = (): boolean => {
+    if (!pagedMode() || pagedLoading() || !pagedHasMore()) return false;
+    pagedLoading.set(true);
+    try {
+      const cur = items();
+      const nextOffset = pagedOffset() + cur.length;
+      const res = queryLibraryPage(buildPagedQuery(PAGED_PAGE_SIZE, nextOffset));
+      pagedTotal.set(res.total);
+      if (res.items.length === 0) return false;
+      const appended = res.items.map(normalizeItem);
+      const merged = [...cur, ...appended];
+      if (merged.length > PAGED_MAX_WINDOW) {
+        const dropCount = merged.length - PAGED_MAX_WINDOW;
+        pagedOffset.set(pagedOffset() + dropCount);
+        items.set(merged.slice(dropCount));
+      } else {
+        items.set(merged);
+      }
+      return true;
+    } finally {
+      pagedLoading.set(false);
+    }
+  };
+
+  // 回滚到顶部附近时按需回填上一页并裁掉底部超窗页，确保大库常驻堆恒定 <= 360 项
+  const loadPrevPagedWindow = (): boolean => {
+    if (!pagedMode() || pagedLoading() || pagedOffset() <= 0) return false;
+    pagedLoading.set(true);
+    try {
+      const curOffset = pagedOffset();
+      const prevOffset = Math.max(0, curOffset - PAGED_PAGE_SIZE);
+      const fetchLen = curOffset - prevOffset;
+      if (fetchLen <= 0) return false;
+      const res = queryLibraryPage(buildPagedQuery(fetchLen, prevOffset));
+      pagedTotal.set(res.total);
+      if (res.items.length === 0) return false;
+      const prepended = res.items.map(normalizeItem);
+      const merged = [...prepended, ...items()];
+      pagedOffset.set(prevOffset);
+      items.set(merged.length > PAGED_MAX_WINDOW ? merged.slice(0, PAGED_MAX_WINDOW) : merged);
+      return true;
+    } finally {
+      pagedLoading.set(false);
+    }
+  };
+
+  // 大库模式（>5,000 项）按需随导航/搜索/筛选拉取 SQLite 分页窗口，常驻内存保持 O(可视窗口)
+  effect(() => {
+    if (!pagedMode()) return;
+    void activeNav();
+    void debouncedSearchQuery();
+    void filters();
+    void sortBy();
+    refreshPagedWindow();
+  });
+
+  // 启动时优先走 SQLite 元数据探测：<=5,000 项全量入内存 + 增量 SQLite 写；>5,000 项自动切换 SQLite 分页窗口
+  void loadLibraryMeta()
+    .then(async (metaRaw) => {
+      const metaParsed = metaRaw
+        ? (JSON.parse(metaRaw) as {
+            exists?: boolean;
+            meta?: Partial<LibraryState> | null;
+            stats?: {
+              total: number;
+              uncategorized: number;
+              untagged: number;
+              pending: number;
+              duplicates: number;
+              folderCounts: Record<string, number>;
+              allTags: string[];
+            };
+          })
+        : null;
+
+      if (metaParsed?.exists && metaParsed.stats && metaParsed.stats.total > LARGE_LIBRARY_THRESHOLD) {
+        if (metaParsed.meta) {
+          hydrateMetaFields(metaParsed.meta);
+          if (Array.isArray(metaParsed.meta.folders)) {
+            folders.set(metaParsed.meta.folders);
+          }
+          const doneOnboarding =
+            metaParsed.meta.onboardingCompleted !== undefined
+              ? Boolean(metaParsed.meta.onboardingCompleted)
+              : true;
+          onboardingCompleted.set(doneOnboarding);
+        }
+        pagedStats.set(metaParsed.stats);
+        pagedMode.set(true);
+        refreshPagedWindow();
+        hydrated = true;
+        return;
+      }
+
+      const raw = await loadLibrary();
       if (!raw) return;
       const parsed = JSON.parse(raw) as { exists: boolean; state: LibraryState };
       if (parsed.exists && parsed.state) {
@@ -473,34 +805,7 @@ export function createCurioStore() {
         );
         const hadLegacySeed =
           cleanedItems.length !== rawItems.length || cleanedFolders.length !== rawFolders.length;
-        const rawMode = parsed.state.colorScheme;
-        if (rawMode === "system" || rawMode === "light" || rawMode === "dark") {
-          applyColorSchemeMode(rawMode);
-        }
-        if (parsed.state.themeId) {
-          applyThemeId(parsed.state.themeId);
-        }
-        if (parsed.state.locale) {
-          applyLocale(parsed.state.locale);
-        }
-        if (parsed.state.backup) {
-          backupConfig.set(normalizeBackupConfig(parsed.state.backup));
-        }
-        if (parsed.state.vlm) {
-          vlmConfig.set(normalizeVLMConfig(parsed.state.vlm));
-        }
-        if (parsed.state.libraryName) {
-          libraryName.set(parsed.state.libraryName);
-        }
-        if (parsed.state.libraryRoot) {
-          libRoot.set(parsed.state.libraryRoot);
-        }
-        if (typeof parsed.state.cardMinimal === "boolean") {
-          cardMinimal.set(parsed.state.cardMinimal);
-        }
-        if (parsed.state.layoutMode === "masonry" || parsed.state.layoutMode === "grid" || parsed.state.layoutMode === "list") {
-          layoutMode.set(parsed.state.layoutMode);
-        }
+        hydrateMetaFields(parsed.state);
         if (hadLegacySeed || cleanedItems.length > 0 || cleanedFolders.length > 0) {
           items.set(cleanedItems);
           folders.set(cleanedFolders);
@@ -513,7 +818,47 @@ export function createCurioStore() {
         if (!doneOnboarding) {
           onboardingOpen.set(true);
         }
-        if (hadLegacySeed) schedulePersist();
+        if (hadLegacySeed) schedulePersist({ full: true });
+        // 后台温和补齐双档缩略图（480px + 240px），旧 640px 缩略图直接降采样出 240px 小档，零原图重解码
+        const needThumbIds = cleanedItems
+          .filter((it) => {
+            if (it.kind !== "image" || !it.filePath) return false;
+            const ext = it.filePath.split(".").pop()?.toLowerCase() ?? "";
+            if (ext === "svg" || ext === "gif") return false;
+            const missingLg = !it.thumbUri || it.thumbUri === it.previewUri || !it.thumbUri.includes("/thumbs/");
+            const missingSm = !it.thumbSmallUri || !it.thumbSmallUri.includes("/thumbs/sm/");
+            return missingLg || missingSm;
+          })
+          .map((it) => it.id);
+        if (needThumbIds.length > 0) {
+          setTimeout(() => {
+            void (async () => {
+              const updates = new Map<string, { thumbUri: string; thumbSmallUri: string }>();
+              for (const id of needThumbIds) {
+                const cur = itemsById().get(id);
+                if (!cur || !cur.filePath) continue;
+                const pair = ensureItemDualThumbnails(cur.filePath, cur.id);
+                const nextLg = pair.thumbUri || cur.thumbUri || "";
+                const nextSm = pair.thumbSmallUri || cur.thumbSmallUri || "";
+                if (nextLg !== cur.thumbUri || nextSm !== cur.thumbSmallUri) {
+                  updates.set(id, { thumbUri: nextLg, thumbSmallUri: nextSm });
+                }
+                await sleepMs(25);
+              }
+              if (updates.size > 0) {
+                items.update((list) =>
+                  list.map((it) => {
+                    const next = updates.get(it.id);
+                    return next ? { ...it, thumbUri: next.thumbUri, thumbSmallUri: next.thumbSmallUri } : it;
+                  }),
+                );
+                schedulePersist({ upsertIds: Array.from(updates.keys()) });
+              }
+            })();
+          }, 1200);
+        }
+        // 启动 4 秒后后台回收 thumbs/ 孤儿文件并校验 256MB 磁盘 LRU 预算
+        setTimeout(() => runThumbMaintenance(items()), 4000);
         const bcfg = backupConfig();
         if (bcfg.connected && bcfg.autoBackup && bcfg.targetPath) {
           const intervalMs = Math.max(1, bcfg.autoIntervalHours || 24) * 3600 * 1000;
@@ -527,7 +872,7 @@ export function createCurioStore() {
       } else {
         onboardingCompleted.set(false);
         onboardingOpen.set(true);
-        schedulePersist();
+        schedulePersist({ full: true });
       }
       hydrated = true;
     })
@@ -539,7 +884,7 @@ export function createCurioStore() {
   effect(() => {
     void cardMinimal();
     void layoutMode();
-    if (hydrated) schedulePersist();
+    if (hydrated) schedulePersist({ meta: true });
   });
 
   // 事件驱动监听 libraryVersion 变化（零空闲 JS VM 唤醒），毫秒级接收独立常驻灵动岛/菜单栏或外部 MCP 写入的素材
@@ -559,6 +904,32 @@ export function createCurioStore() {
         }
         lastKnownLibVersion = nextVer;
         try {
+          if (pagedMode()) {
+            const metaRaw = await loadLibraryMeta();
+            if (metaRaw) {
+              const metaParsed = JSON.parse(metaRaw) as {
+                exists?: boolean;
+                meta?: Partial<LibraryState> | null;
+                stats?: {
+                  total: number;
+                  uncategorized: number;
+                  untagged: number;
+                  pending: number;
+                  duplicates: number;
+                  folderCounts: Record<string, number>;
+                  allTags: string[];
+                };
+              };
+              if (metaParsed.exists && metaParsed.stats) {
+                pagedStats.set(metaParsed.stats);
+                if (Array.isArray(metaParsed.meta?.folders)) {
+                  folders.set(metaParsed.meta!.folders!);
+                }
+                refreshPagedWindow();
+              }
+            }
+            continue;
+          }
           const raw = await loadLibrary();
           if (!raw) continue;
           const parsed = JSON.parse(raw) as { exists: boolean; state: LibraryState };
@@ -585,6 +956,22 @@ export function createCurioStore() {
   startLibrarySyncLoop();
 
   const navStats = computed(() => {
+    const pStats = pagedMode() ? pagedStats() : null;
+    if (pStats) {
+      const folderCounts = new Map<string, number>();
+      for (const [k, v] of Object.entries(pStats.folderCounts ?? {})) {
+        folderCounts.set(k, v);
+      }
+      return {
+        total: pStats.total,
+        uncategorized: pStats.uncategorized,
+        untagged: pStats.untagged,
+        pending: pStats.pending,
+        duplicates: pStats.duplicates,
+        duplicateHashes: new Set<string>(),
+        folderCounts,
+      };
+    }
     const all = items();
     const shaCounts = new Map<string, number>();
     const folderCounts = new Map<string, number>();
@@ -643,6 +1030,9 @@ export function createCurioStore() {
   });
 
   const visibleItems = computed((): ReferenceItem[] => {
+    if (pagedMode()) {
+      return items();
+    }
     const nav = activeNav();
     const all = items();
     const src = nav === "sys:recent" ? all.slice(0, 24) : all;
@@ -650,7 +1040,8 @@ export function createCurioStore() {
     const targetFid = nav.startsWith("folder:") ? nav.slice("folder:".length) : "";
 
     const q = debouncedSearchQuery().trim().toLowerCase();
-    const terms = q ? q.split(/\s+/).filter(Boolean) : null;
+    const ftsHitSet = q ? new Set(searchLibraryIds(q)) : null;
+    const terms = q && (!ftsHitSet || ftsHitSet.size === 0) ? q.split(/\s+/).filter(Boolean) : null;
     const folderNameById = terms ? new Map(folders().map((f) => [f.id, f.name.toLowerCase()])) : null;
 
     const f = filters();
@@ -696,7 +1087,9 @@ export function createCurioStore() {
         }
         if (!colorHit) continue;
       }
-      if (terms) {
+      if (ftsHitSet && ftsHitSet.size > 0) {
+        if (!ftsHitSet.has(i.id)) continue;
+      } else if (terms) {
         const base = baseSearchTextForItem(i);
         let folderNames = "";
         if (i.folderIds.length > 0 && folderNameById) {
@@ -826,11 +1219,11 @@ export function createCurioStore() {
 
   const updateItem = (id: string, patch: Partial<ReferenceItem>) => {
     items.update((list) => list.map((it) => (it.id === id ? { ...it, ...patch } : it)));
-    schedulePersist();
+    schedulePersist({ upsertIds: [id] });
   };
 
   const toggleFavorite = (id: string) => {
-    const current = items().find((i) => i.id === id);
+    const current = itemsById().get(id);
     if (!current) return;
     const next = !current.favorite;
     updateItem(id, { favorite: next });
@@ -845,7 +1238,8 @@ export function createCurioStore() {
     if (itemActionDialog()?.itemId === id) {
       itemActionDialog.set(null);
     }
-    schedulePersist();
+    schedulePersist({ deleteIds: [id] });
+    setTimeout(() => runThumbMaintenance(items()), 400);
     toastManager.add({ title: t("toast.removed"), type: "info" });
   };
 
@@ -894,7 +1288,7 @@ export function createCurioStore() {
       toastManager.add({ title: t("toast.nameEmpty"), type: "warning" });
       return false;
     }
-    const current = items().find((i) => i.id === id);
+    const current = itemsById().get(id);
     if (!current) return false;
     if (clean === current.title) return true;
     updateItem(id, { title: clean });
@@ -907,7 +1301,7 @@ export function createCurioStore() {
   };
 
   const moveItemToFolder = (id: string, folderId: string) => {
-    const current = items().find((i) => i.id === id);
+    const current = itemsById().get(id);
     if (!current) return;
     if (!folderId) {
       if (current.folderIds.length === 0) return;
@@ -1004,7 +1398,7 @@ export function createCurioStore() {
       return false;
     }
     const folderId = ensureFolderByName(trimmed, "user", icon, color);
-    const current = items().find((i) => i.id === itemId);
+    const current = itemsById().get(itemId);
     if (current) {
       updateItem(itemId, { folderIds: [folderId] });
       toastManager.add({ title: t("toast.movedToFolder", { name: trimmed }), type: "success" });
@@ -1077,7 +1471,7 @@ export function createCurioStore() {
   };
 
   const applyAIResult = async (itemId: string, res: VLMClassifyResult): Promise<string> => {
-    const current = items().find((i) => i.id === itemId);
+    const current = itemsById().get(itemId);
     if (!current) return "";
 
     const existingLower = new Set(current.tags.map((t) => t.toLowerCase()));
@@ -1108,7 +1502,7 @@ export function createCurioStore() {
     options?: { silent?: boolean },
   ): Promise<"ok" | "rate_limited" | "error" | "skipped"> => {
     if (busyAIIds()[itemId]) return "skipped";
-    const target = items().find((i) => i.id === itemId);
+    const target = itemsById().get(itemId);
     if (!target) return "skipped";
     const cfg = vlmConfig();
     if (!isVLMReady(cfg)) {
@@ -1232,7 +1626,7 @@ export function createCurioStore() {
   };
 
   const acceptSuggestedTag = (itemId: string, tag: string) => {
-    const it = items().find((x) => x.id === itemId);
+    const it = itemsById().get(itemId);
     if (!it) return;
     const nextTags = it.tags.includes(tag) ? it.tags : [...it.tags, tag];
     const nextSuggested = it.suggestedTags.filter((t) => t !== tag);
@@ -1245,7 +1639,7 @@ export function createCurioStore() {
   };
 
   const dismissSuggestedTag = (itemId: string, tag: string) => {
-    const it = items().find((x) => x.id === itemId);
+    const it = itemsById().get(itemId);
     if (!it) return;
     const nextSuggested = it.suggestedTags.filter((t) => t !== tag);
     const stillPending = nextSuggested.length > 0 || Boolean(it.suggestedFolder);
@@ -1256,7 +1650,7 @@ export function createCurioStore() {
   };
 
   const acceptSuggestedFolder = (itemId: string) => {
-    const it = items().find((x) => x.id === itemId);
+    const it = itemsById().get(itemId);
     if (!it || !it.suggestedFolder) return;
     const fid = ensureFolderByName(it.suggestedFolder, "ai");
     const nextFolders = it.folderIds.includes(fid) ? it.folderIds : [...it.folderIds, fid];
@@ -1269,7 +1663,7 @@ export function createCurioStore() {
   };
 
   const acceptAllPendingForItem = (itemId: string) => {
-    const it = items().find((x) => x.id === itemId);
+    const it = itemsById().get(itemId);
     if (!it) return;
     const nextFolders = [...it.folderIds];
     if (it.suggestedFolder) {
@@ -1287,7 +1681,7 @@ export function createCurioStore() {
   };
 
   const dismissAllPendingForItem = (itemId: string) => {
-    const it = items().find((x) => x.id === itemId);
+    const it = itemsById().get(itemId);
     if (!it) return;
     updateItem(itemId, {
       suggestedTags: [],
@@ -1313,9 +1707,32 @@ export function createCurioStore() {
     const source = activeNav() === "sys:to_review" ? visibleItems() : items();
     const pending = source.filter((i) => i.reviewStatus === "pending");
     if (pending.length === 0) return;
+    const folderIdsByItem = new Map<string, string[]>();
+    const pendingIds = new Set<string>();
     for (const it of pending) {
-      acceptAllPendingForItem(it.id);
+      pendingIds.add(it.id);
+      const nextFolders = [...it.folderIds];
+      if (it.suggestedFolder) {
+        const fid = ensureFolderByName(it.suggestedFolder, "ai");
+        if (!nextFolders.includes(fid)) nextFolders.push(fid);
+      }
+      folderIdsByItem.set(it.id, nextFolders);
     }
+    // 单次批量更新，避免 N 次全量数组拷贝与 N 次画布重排
+    items.update((list) =>
+      list.map((it) => {
+        if (!pendingIds.has(it.id)) return it;
+        return {
+          ...it,
+          tags: Array.from(new Set([...it.tags, ...it.suggestedTags])),
+          suggestedTags: [],
+          folderIds: folderIdsByItem.get(it.id) ?? it.folderIds,
+          suggestedFolder: "",
+          reviewStatus: "reviewed",
+        };
+      }),
+    );
+    schedulePersist({ upsertIds: Array.from(pendingIds) });
     toastManager.add({ title: t("toast.acceptedAllPending", { count: pending.length }), type: "success" });
   };
 
@@ -1356,7 +1773,7 @@ export function createCurioStore() {
       return 0;
     }
     items.update((list) => [...fresh, ...list]);
-    schedulePersist();
+    schedulePersist({ upsertIds: fresh.map((it) => it.id) });
     const label =
       dupes.length > 0
         ? t("toast.importedWithDups", { count: fresh.length, dups: dupes.length })
@@ -1478,7 +1895,7 @@ export function createCurioStore() {
   };
 
   const executeImageTool = async (req: ImageToolRequest): Promise<ImageToolResult | null> => {
-    const target = items().find((i) => i.id === req.itemId);
+    const target = itemsById().get(req.itemId);
     if (!target) return null;
     if (target.kind !== "image") {
       toastManager.add({ title: t("toast.toolUnsupported"), type: "info" });
@@ -1493,6 +1910,7 @@ export function createCurioStore() {
         const created = normalizeItem(res.createdItem);
         items.update((list) => [created, ...list]);
         selectedId.set(created.id);
+        schedulePersist({ upsertIds: [created.id] });
       } else if (res.version) {
         // 首次创建新版本时，自动将原图保存为基线快照，便于在顶栏版本历史中随时回溯原图
         const existingVersions = target.versions ?? [];
@@ -1515,6 +1933,7 @@ export function createCurioStore() {
           filePath: res.filePath,
           previewUri: res.previewUri,
           thumbUri: res.thumbUri || res.previewUri,
+          thumbSmallUri: res.thumbSmallUri || res.thumbUri || res.previewUri,
           format: res.format,
           ...(res.mimeType ? { mimeType: res.mimeType } : {}),
           ...(res.sha256 ? { sha256: res.sha256 } : {}),
@@ -1525,7 +1944,6 @@ export function createCurioStore() {
           versions: [res.version, ...baseVersions],
         });
       }
-      schedulePersist();
       toastManager.add({
         title: t("toast.toolDone", { before: formatBytes(res.beforeBytes), after: formatBytes(res.afterBytes) }),
         description: res.outputMode === "new_item" ? t("toast.toolSavedNew") : t("toast.toolSavedVersion"),
@@ -1547,10 +1965,12 @@ export function createCurioStore() {
 
   const restoreVersion = (itemId: string, v: ItemVersion) => {
     const uri = v.filePath.startsWith("file://") ? v.filePath : `file://${v.filePath}`;
+    const pair = ensureItemDualThumbnails(v.filePath, `${itemId}_${v.id}`);
     updateItem(itemId, {
       filePath: v.filePath,
       previewUri: uri,
-      thumbUri: uri,
+      thumbUri: pair.thumbUri || uri,
+      thumbSmallUri: pair.thumbSmallUri || pair.thumbUri || uri,
       format: v.format,
       width: v.width,
       height: v.height,
@@ -1642,6 +2062,8 @@ export function createCurioStore() {
   };
 
   const allTags = computed((): string[] => {
+    const pStats = pagedMode() ? pagedStats() : null;
+    if (pStats) return pStats.allTags ?? [];
     const set = new Set<string>();
     for (const it of items()) {
       for (const t of it.tags) set.add(t);
@@ -1697,18 +2119,8 @@ export function createCurioStore() {
     }
     backingUp.set(true);
     try {
-      // 先刷盘确保 library.json 是最新状态再执行备份
-      if (saveTimer) {
-        clearTimeout(saveTimer);
-        saveTimer = null;
-      }
-      savingInFlight = true;
-      try {
-        await saveLibrary(JSON.stringify(snapshotState()));
-        lastKnownLibVersion = Number(libraryVersion()) || lastKnownLibVersion;
-      } finally {
-        savingInFlight = false;
-      }
+      // 先刷盘确保 SQLite 为最新状态再执行备份
+      await flushPendingWrites();
       const raw = await runCloudBackup(cfg.targetPath, JSON.stringify(cfg));
       const res = JSON.parse(raw) as BackupResult;
       const msg = t("toast.backupSummary", { items: res.itemCount, copied: res.copiedFiles, skipped: res.skippedFiles });
@@ -1785,15 +2197,33 @@ export function createCurioStore() {
     }
   };
 
+  const visibleTotalCount = computed((): number =>
+    pagedMode() ? pagedTotal() : visibleItems().length,
+  );
+
   return {
     libraryName,
     libRoot,
     items,
+    itemsById,
     folders,
     vlmConfig,
     backupConfig,
     backingUp,
     restoringBackup,
+    pagedMode,
+    pagedOffset,
+    pagedHasMore,
+    loadMorePagedWindow,
+    loadPrevPagedWindow,
+    visibleTotalCount,
+    thumbCacheMaxMb,
+    setThumbCacheMaxMb,
+    rebuildingThumbs,
+    getThumbCacheStats,
+    runThumbGcNow,
+    compactOversizedThumbsNow,
+    rebuildAllThumbnails,
     activeNav,
     selectedId,
     searchQuery,

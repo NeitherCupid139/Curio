@@ -81,6 +81,8 @@ export function registerAppMenuActions(actions: AppMenuActions): void {
 }
 
 export function publishRecentThumbUris(uris: string[]): void {
+  const prev = recentThumbUris();
+  if (prev.length === uris.length && prev.every((v, i) => v === uris[i])) return;
   recentThumbUris.set(uris);
 }
 

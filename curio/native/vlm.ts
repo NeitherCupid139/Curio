@@ -1,30 +1,13 @@
-// [INPUT]: 依赖 fs/promises、curio-native 的 CurioNative、../i18n 的 locale、标准 fetch 与 ../types 的 VLMConfig/VLMClassifyResult
+// [INPUT]: 依赖 curio-native 的 CurioNative、../i18n 的 locale、标准 fetch 与 ../types 的 VLMConfig/VLMClassifyResult
 // [OUTPUT]: 导出 listVLMModels、classifyItemVLM（多模态发图 + 双协议）、testVLMConnection
-// [POS]: curio/native 的 OpenAI 兼容 VLM API 客户端，支持 /chat/completions 与 /responses 双协议、本地大图压缩转 Base64 视觉输入与 429/5xx 指数退避重试。
+// [POS]: curio/native 的 OpenAI 兼容 VLM API 客户端，支持 /chat/completions 与 /responses 双协议、Rust 内存直出压缩 Base64 视觉输入与 429/5xx 指数退避重试。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
-import fs from "fs/promises";
 import { CurioNative } from "curio-native";
 import { locale } from "../i18n";
 import type { VLMClassifyResult, VLMConfig } from "../types";
 
-const B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-const MAX_RAW_IMAGE_BYTES = 950 * 1024;
-
-function bytesToBase64(bytes: Uint8Array): string {
-  let out = "";
-  const len = bytes.length;
-  for (let i = 0; i < len; i += 3) {
-    const b0 = bytes[i];
-    const b1 = i + 1 < len ? bytes[i + 1] : 0;
-    const b2 = i + 2 < len ? bytes[i + 2] : 0;
-    const triple = (b0 << 16) | (b1 << 8) | b2;
-    out += B64_CHARS[(triple >> 18) & 63];
-    out += B64_CHARS[(triple >> 12) & 63];
-    out += i + 1 < len ? B64_CHARS[(triple >> 6) & 63] : "=";
-    out += i + 2 < len ? B64_CHARS[triple & 63] : "=";
-  }
-  return out;
-}
+const VLM_MAX_IMAGE_DIM = 1536;
+const VLM_JPEG_QUALITY = 80;
 
 function normalizeBaseUrl(raw: string): string {
   return (raw || "https://api.openai.com/v1")
@@ -50,22 +33,6 @@ function stripFileUrl(src: string): string {
   return path;
 }
 
-function mimeFromPath(path: string): string {
-  const ext = path.split("?")[0].split(".").pop()?.toLowerCase() ?? "";
-  switch (ext) {
-    case "png":
-      return "image/png";
-    case "webp":
-      return "image/webp";
-    case "gif":
-      return "image/gif";
-    case "jpg":
-    case "jpeg":
-    default:
-      return "image/jpeg";
-  }
-}
-
 const VLM_RASTER_EXTS = new Set(["png", "jpg", "jpeg", "webp", "gif", "heic", "avif", "bmp", "tif", "tiff"]);
 
 async function resolveImageDataUrl(imageSource: string): Promise<string> {
@@ -79,39 +46,7 @@ async function resolveImageDataUrl(imageSource: string): Promise<string> {
   if (!VLM_RASTER_EXTS.has(ext)) {
     return "";
   }
-  let bytes = await fs.readFile(localPath);
-  let mime = mimeFromPath(localPath);
-
-  // Compress large raster images to a lightweight JPEG before base64 upload to keep latency low.
-  if (bytes.length > MAX_RAW_IMAGE_BYTES && mime !== "image/gif") {
-    const rand = Math.random().toString(36).slice(2, 8);
-    const tmpDst = `${CurioNative.appDataDir() || "."}/.vlm_tmp_${Date.now().toString(36)}_${rand}.jpg`;
-    try {
-      const procRaw = CurioNative.processImage(
-        JSON.stringify({
-          srcPath: localPath,
-          dstPath: tmpDst,
-          op: "compress",
-          format: "jpeg",
-          quality: 78,
-        }),
-      );
-      const proc = JSON.parse(procRaw || "{}") as { ok?: boolean };
-      if (proc.ok) {
-        const compressed = await fs.readFile(tmpDst);
-        if (compressed.length > 0 && compressed.length < bytes.length) {
-          bytes = compressed;
-          mime = "image/jpeg";
-        }
-      }
-    } catch {
-      // Fall back to original image bytes if compression fails.
-    } finally {
-      await fs.unlink(tmpDst).catch(() => {});
-    }
-  }
-
-  return `data:${mime};base64,${bytesToBase64(bytes)}`;
+  return CurioNative.prepareVlmImageDataUri(localPath, VLM_MAX_IMAGE_DIM, VLM_JPEG_QUALITY);
 }
 
 function authHeaders(cfg: VLMConfig): Record<string, string> {

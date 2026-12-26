@@ -2,7 +2,7 @@
 // [OUTPUT]: 导出 Locale、I18nKey、LOCALE_OPTIONS、locale、normalizeLocale、applyLocale、t、themeDisplayName、providerPresetLabel；按当前语言单份按需加载词典
 // [POS]: curio/ 的多语言国际化核心层，支持简中（zh-CN）、繁中（zh-TW）、英语（en）、日语（ja）与韩语（ko），仅在 JS 堆常驻当前语言 1 份字典以压缩待机内存。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
-import { loadLocaleDict } from "./native";
+import { loadLocaleDictObj } from "./native";
 import { signal } from "nsh";
 import type { ThemeId } from "./themes";
 
@@ -35,12 +35,7 @@ function ensureDict(loc: Locale): Dict {
   if (activeLocaleKey === loc) {
     return activeDict;
   }
-  try {
-    const raw = loadLocaleDict(loc);
-    activeDict = raw ? (JSON.parse(raw) as Dict) : {};
-  } catch {
-    activeDict = {};
-  }
+  activeDict = loadLocaleDictObj(loc);
   activeLocaleKey = loc;
   return activeDict;
 }

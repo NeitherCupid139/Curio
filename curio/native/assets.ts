@@ -20,9 +20,12 @@ const DICTS: Record<string, Record<string, string>> = {
 type IconEntry = string | { light?: string; dark?: string };
 const ICON_MAP = providerIcons as Record<string, IconEntry>;
 
+export function loadLocaleDictObj(loc: string): Record<string, string> {
+  return DICTS[loc] ?? DICTS["zh-CN"] ?? {};
+}
+
 export function loadLocaleDict(loc: string): string {
-  const dict = DICTS[loc] ?? DICTS["zh-CN"] ?? {};
-  return JSON.stringify(dict);
+  return JSON.stringify(loadLocaleDictObj(loc));
 }
 
 export function providerIconUri(providerId: string, dark: boolean): string {

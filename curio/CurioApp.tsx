@@ -55,13 +55,14 @@ export function CurioApp() {
     importLocalFiles: () => store.importLocalFiles(),
   });
 
-  // 实时把最近 3 张素材缩略图同步给灵动岛扇形预览（零磁盘轮询）
+  // 实时把最近 3 张素材缩略图同步给灵动岛扇形预览（优先 240px 小档 + O(1) 短路扫描 + 去重发布）
   effect(() => {
-    const uris = store
-      .items()
-      .filter((it) => it.thumbUri || it.previewUri)
-      .slice(0, 3)
-      .map((it) => it.thumbUri || it.previewUri);
+    const all = store.items();
+    const uris: string[] = [];
+    for (let i = 0; i < all.length && uris.length < 3; i++) {
+      const u = all[i].thumbSmallUri || all[i].thumbUri || all[i].previewUri;
+      if (u) uris.push(u);
+    }
     publishRecentThumbUris(uris);
   });
   const inspectorVisible = () => store.inspectorOpen();
@@ -341,7 +342,7 @@ export function CurioApp() {
                   <TopBar
                     store={store}
                     title={activeTitle()}
-                    count={store.visibleItems().length}
+                    count={store.visibleTotalCount()}
                     sidebarOpen={store.sidebarOpen()}
                     onToggleSidebar={() => store.sidebarOpen.set(true)}
                     searchInputRef={(r) => {

@@ -3,7 +3,7 @@ level: L2
 parent: CLAUDE.md
 members:
   CurioApp.tsx: Curio 参考素材库主工作台入口，外包 ThemeScope 动态主题作用域，沿用三栏岛屿壳层，挂载全局 ItemActionDialogs，集成全窗口拖放直存、快捷键（⌘V/⌘O/⌘,/Space/⌘J/⌘K/⇧⌘S/I/←/→/Esc）与快速跳转
-  store.ts: 响应式素材库状态机，封装 library.json 读写与 waitLibraryVersion 事件驱动跨窗口同步（含外观模式、配色主题、界面语言与多服务商独立 VLM 配置持久化）、单趟过滤与 O(1) ID 索引、HEX 颜色缓存与相似结果记忆化、素材重命名/移动文件夹/弹窗调度、四层剪贴板/拖放直存、AI 分类与内置图片工具
+  store.ts: 响应式素材库状态机，封装 SQLite WAL + FTS5 增量持久化与大库分页窗口（>5,000 项自动切换 O(可视窗口) 分页，<=5,000 项内存反应式 + 增量 SQLite 写与 FTS5 检索）、双档缩略图补齐与磁盘 LRU/孤儿回收、waitLibraryVersion 跨进程同步、O(1) ID 索引与相似结果记忆化、四层剪贴板/拖放直存、AI 分类与内置图片工具
   i18n.ts: 五语国际化引擎（zh-CN / zh-TW / en / ja / ko，经 curio/native 按当前语言单份按需加载词典，避免五语全量常驻 JS 堆），导出 locale/applyLocale/t/themeDisplayName/providerPresetLabel
   types.ts: 前端领域模型与视图筛选类型契约，与 internal/curiocore/models.go 严格对齐
   seedData.ts: 空库初始状态与 OpenAI 兼容 VLM 默认配置
@@ -15,7 +15,7 @@ members:
   components/TopBar.tsx: 单行顶栏，含侧栏展开钮、视图标题与计数、搜索框、筛选、排布与排序双行视图菜单（待审核视图附带转盘模式）、信息卡片/纯图模式与右侧详情栏开关
   components/BottomBar.tsx: 主画布底栏，含素材计数、居中缩放滑杆控制，未分类视图右下角提供「全部 AI 识别」及进度，待审核视图右下角提供「全部采纳」一键批处理
   components/FilterBar.tsx: 多维筛选条，支持图片（PNG/JPEG/WEBP/GIF/HEIC/AVIF/TIFF/SVG）、视频（MP4/MOV/M4V/WEBM）、3D 模型（GLB/GLTF/OBJ/STL）与设计稿（FIGMA/PSD）、构图比例与主色调色板过滤
-  components/MasonryGrid.tsx: 主画布画廊，瀑布流与网格共享扁平绝对定位舞台、60 项起自动启用二分窗口化虚拟滚动（O(log N + K)）与按列宽自适应缩略图解码，列表视图支持平滑位移缩放，仅在待审核视图显示待审角标，支持收藏星标切换与置顶、右键菜单与原地共享元素放大
+  components/MasonryGrid.tsx: 主画布画廊，瀑布流与网格共享扁平绝对定位舞台、二分窗口化虚拟滚动（O(log N + K)），主窗隐藏驻留托盘时释放卡片视图，列表视图支持平滑位移缩放，仅在待审核视图显示待审角标，支持收藏星标切换与置顶、右键菜单与原地共享元素放大
   components/ItemContextMenu.tsx: 共享素材右键上下文菜单，覆盖预览、收藏置顶、AI 整理、采纳建议、查看详情、图片工具、重命名、移动到文件夹子菜单（含移至未分类与新建并移入）、设置分类、管理标签、复制子菜单、访达定位、来源打开与删除确认
   components/ItemActionDialogs.tsx: 全局单例素材操作弹窗宿主，承载重命名、多选分类、管理标签、新建文件夹并移入与移除确认 AlertDialog，由 ItemContextMenu 与 InfoPanel 共享驱动
   components/InspectorSidebar.tsx: 右侧检查器薄壳容器，常规视图切换 InfoPanel / SimilarPanel / ToolsPanel，infoOnly 模式隐藏顶部页签直出 InfoPanel
@@ -29,7 +29,7 @@ members:
   components/MorphSlider.tsx: 全屏无黑边 GPU 融化（melt）轮播图组件，采用 NSGo 原生 WGSL ShaderTransition 实现噪波融化、RGB 色差分离、呼吸动效、拖拽切卡与毛玻璃导航控件
   components/ReviewDeck.tsx: 待审核工作台，占满全区域的融化 MorphSlider 舞台（仅通过放大按钮预览）+ 无阴影扁平一体式底部操作栏（标签/文件夹/放大/撤销 | 采纳/忽略 | AI 重识别），详情与建议由右侧纯信息 InspectorSidebar 承载
   components/OnboardingOverlay.tsx: 极简原生居中三步引导舞台（56px 红绿灯避让顶栏含语言 Select 与进度胶囊、Step 1 明暗与 10 套实时换肤主题矩阵、Step 2 三列快捷采集卡与快捷键、Step 3 可选 AI 接口配置与固定操作底栏），空库自动弹出，支持从设置页通用栏重新查看
-  components/SettingsDialog.tsx: 双栏 macOS 风格设置弹窗（左侧搜索与六区导航 + 右侧标题与圆角分组卡片），语言切换采用 Select 下拉菜单，AI 分类委托 AISettingsPanel，云盘备份委托 BackupSettingsPanel，收敛外观（跟随系统/浅色/深色与 10 套主题卡片网格）、素材库、云盘备份、重新查看引导入口与快捷键速查，支持跨区设置搜索
+  components/SettingsDialog.tsx: 双栏 macOS 风格设置弹窗（左侧搜索与六区导航 + 右侧标题与圆角分组卡片），语言切换采用 Select 下拉菜单，AI 分类委托 AISettingsPanel，云盘备份委托 BackupSettingsPanel，收敛外观（跟随系统/浅色/深色与 10 套主题卡片网格）、素材库与缩略图磁盘缓存面板（双档占用统计/LRU 上限/旧图压缩/清理与重建）、云盘备份、重新查看引导入口与快捷键速查，支持跨区设置搜索
   components/AISettingsPanel.tsx: AI 分类设置面板，提供分组服务商选择器（已配置项绿点提示）、每服务商独立 API Key/Base URL/Model/协议持久化（OpenAI 兼容与 Responses API 双协议）、本地免密支持、分类行为开关与连通测试
   components/BackupSettingsPanel.tsx: 云盘备份设置面板，支持 iCloud 云盘、谷歌云盘、OneDrive 本机自动探测与手动选目录连接、立即增量备份、自动定时策略与历史快照恢复
 [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md

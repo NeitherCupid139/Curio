@@ -28,6 +28,7 @@ export interface ReferenceItem {
   filePath: string;
   previewUri: string;
   thumbUri?: string;
+  thumbSmallUri?: string;
   sourceUrl: string;
   width: number;
   height: number;
@@ -150,6 +151,16 @@ export interface LibraryState {
   onboardingCompleted?: boolean;
   cardMinimal?: boolean;
   layoutMode?: LayoutMode;
+  thumbCacheMaxMb?: number;
+}
+
+export interface ThumbCacheStats {
+  totalBytes: number;
+  lgBytes: number;
+  smBytes: number;
+  lgFiles: number;
+  smFiles: number;
+  oversizedLgFiles: number;
 }
 
 export interface VLMClassifyResult {
@@ -194,6 +205,7 @@ export interface ImageToolResult {
   filePath: string;
   previewUri: string;
   thumbUri?: string;
+  thumbSmallUri?: string;
   format: string;
   mimeType?: string;
   sha256?: string;

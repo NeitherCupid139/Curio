@@ -163,59 +163,67 @@ export function DesktopShell() {
     flash(count > 0 ? t("toast.imported", { count }) : t("toast.noSupportedImage"));
   };
 
-  // 主窗口回到前台时立即隐藏灵动岛，仅在主窗口关闭/最小化/切到后台时允许触发
+  // 仅当主窗口处于后台/隐藏状态时按需启动自适应光标检测（主窗口在前台时 0 轮询 0 CPU）
   effect(() => {
     if (!isMac) return;
     if (!isMainWindowInBackground()) {
       hideIslandNow();
+      return;
     }
-  });
 
-  // 经 CoreGraphics 全局光标坐标精准判定刘海悬停区（仅 macOS 且主窗口关闭或在后台时响应）
-  effect(() => {
-    if (!isMac) return;
+    let cancelled = false;
+    let pollTimer: ReturnType<typeof setTimeout> | null = null;
     let overSince = 0;
-    const poll = setInterval(() => {
-      if (modalBusy) return;
-      if (!isMainWindowInBackground()) {
-        overSince = 0;
-        if (expanded()) hideIslandNow();
+    let cachedMetrics = notchMetrics();
+    let metricsAt = Date.now();
+
+    const tick = () => {
+      if (cancelled) return;
+      if (modalBusy) {
+        pollTimer = setTimeout(tick, 220);
         return;
       }
 
-      const raw = CurioNative.cursorPos();
-      if (!raw) return;
-      const parts = raw.split(",");
-      if (parts.length !== 2) return;
-      const px = Number(parts[0]);
-      const py = Number(parts[1]);
-      if (!Number.isFinite(px) || !Number.isFinite(py)) return;
-
-      const gm = notchMetrics();
+      const now = Date.now();
+      if (now - metricsAt > 5000) {
+        cachedMetrics = notchMetrics();
+        metricsAt = now;
+      }
+      const gm = cachedMetrics;
       const cx = gm.x + ISLAND_W / 2;
       const isOpen = expanded();
       const halfW = isOpen ? ISLAND_W / 2 + 16 : SENSOR_W / 2;
       const maxY = gm.y + (isOpen ? gm.islandH + 16 : gm.sensorH + 8);
-      const inZone = py >= gm.y - 2 && py <= maxY && Math.abs(px - cx) <= halfW;
+      const zone = CurioNative.cursorInRect(cx - halfW, cx + halfW, gm.y - 2, maxY, maxY + 120);
 
-      if (inZone) {
+      if (zone === 2) {
         cancelCollapse();
         if (!isOpen) {
-          const now = Date.now();
           if (overSince === 0) overSince = now;
           if (now - overSince >= 50) {
             expanded.set(true);
             Window.get("curio-notch")?.show();
           }
         }
+        pollTimer = setTimeout(tick, 60);
       } else {
         overSince = 0;
         if (isOpen && !dragOver() && !collapseTimer) {
           scheduleCollapse();
         }
+        // 光标远离顶部刘海区时退避至 280ms，靠近顶部或展开态保持 60ms 灵敏响应
+        pollTimer = setTimeout(tick, isOpen || zone === 1 ? 60 : 280);
       }
-    }, 50);
-    return () => clearInterval(poll);
+    };
+
+    pollTimer = setTimeout(tick, 120);
+    return () => {
+      cancelled = true;
+      if (pollTimer) {
+        clearTimeout(pollTimer);
+        pollTimer = null;
+      }
+    };
   });
 
   // 常驻模式：关闭主窗口时保持菜单栏与灵动岛在线；Dock reopen 重新唤起主窗
@@ -444,7 +452,7 @@ export function DesktopShell() {
           >
             {dragOver() ? (
               <Icon name="upload" size={22} color="#60a5fa" />
-            ) : recentThumbUris().length > 0 ? (
+            ) : expanded() && recentThumbUris().length > 0 ? (
               recentThumbUris().map((uri, idx) => (
                 <View
                   style={{
