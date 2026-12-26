@@ -158,11 +158,14 @@ for (const dir of ["components", "curio"]) {
   }
 }
 
-// Dialog 根高度门禁：Dialog 根 View 可接 class。
+// Dialog 根高度与子槽门禁：Dialog 根 View 可接 class，且 BaseDialog 禁条件卸载 props.children（NSH 下会导致弹层打开空白）。
 {
   const dialog = readFileSync(fromRoot("components/ui/dialog.tsx"), "utf8");
   if (!dialog.includes("class?: string") || !dialog.includes("class={props.class}")) {
     findings.push("components/ui/dialog.tsx dialog-root-class Dialog 根 View 未开放 class");
+  }
+  if (/\{mounted\(\)\s*\?/.test(dialog) || /onClose=\{\(\)\s*=>\s*\{[\s\S]*?mounted\.set\(false\)/.test(dialog)) {
+    findings.push("components/ui/dialog.tsx dialog-direct-children 禁在 BaseDialog 内用 mounted 条件包裹 props.children（会导致弹层打开呈现空白）");
   }
 }
 

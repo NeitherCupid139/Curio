@@ -155,11 +155,27 @@ static NOTCH_RECT: Mutex<NotchSensorRect> = Mutex::new(NotchSensorRect {
 });
 
 #[cfg(target_os = "macos")]
+static NOTCH_EVAL_EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+#[cfg(target_os = "macos")]
+static NOTCH_LAST_EVAL_MS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(target_os = "macos")]
 fn eval_notch_cursor_macos() {
     let rect = *NOTCH_RECT.lock().unwrap_or_else(|e| e.into_inner());
     if !rect.active {
         return;
     }
+    // Coalesce 60–120Hz global mouse-move bursts to <=30Hz so background cursor motion
+    // does not spam CoreGraphics IPC (`CGEventCreate`) on the main thread.
+    let now_ms = NOTCH_EVAL_EPOCH
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64;
+    let prev_ms = NOTCH_LAST_EVAL_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(prev_ms) < 32 {
+        return;
+    }
+    NOTCH_LAST_EVAL_MS.store(now_ms, Ordering::Relaxed);
     #[repr(C)]
     #[derive(Copy, Clone)]
     struct CGPoint {
