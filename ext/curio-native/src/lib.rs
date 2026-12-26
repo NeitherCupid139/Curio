@@ -31,6 +31,167 @@ static WATCH_STARTED: OnceLock<Mutex<bool>> = OnceLock::new();
 static LAST_LOCAL_LIB_SIG: OnceLock<Mutex<Option<(SystemTime, u64)>>> = OnceLock::new();
 static LAST_LOCAL_DB_VER: AtomicU64 = AtomicU64::new(0);
 
+struct AsyncWaiterState {
+    seq: u64,
+    value: u64,
+    wakers: Vec<std::task::Waker>,
+}
+
+struct AsyncEventCell {
+    inner: Mutex<AsyncWaiterState>,
+}
+
+impl AsyncEventCell {
+    const fn new(initial_value: u64) -> Self {
+        Self {
+            inner: Mutex::new(AsyncWaiterState {
+                seq: 0,
+                value: initial_value,
+                wakers: Vec::new(),
+            }),
+        }
+    }
+
+    fn notify_value(&self, value: u64) {
+        let wakers = {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            st.seq = st.seq.wrapping_add(1);
+            st.value = value;
+            std::mem::take(&mut st.wakers)
+        };
+        for w in wakers {
+            w.wake();
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn notify_if_changed(&self, value: u64) {
+        let wakers = {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if st.seq > 0 && st.value == value {
+                return;
+            }
+            st.seq = st.seq.wrapping_add(1);
+            st.value = value;
+            std::mem::take(&mut st.wakers)
+        };
+        for w in wakers {
+            w.wake();
+        }
+    }
+
+    fn wait_value_gt(&'static self, since: u64) -> impl std::future::Future<Output = u64> {
+        struct WaitValueGt {
+            cell: &'static AsyncEventCell,
+            since: u64,
+        }
+        impl std::future::Future for WaitValueGt {
+            type Output = u64;
+            fn poll(
+                self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Self::Output> {
+                let mut st = self.cell.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if st.value > self.since {
+                    return std::task::Poll::Ready(st.value);
+                }
+                if !st.wakers.iter().any(|w| w.will_wake(cx.waker())) {
+                    st.wakers.push(cx.waker().clone());
+                }
+                std::task::Poll::Pending
+            }
+        }
+        WaitValueGt { cell: self, since }
+    }
+
+    fn wait_seq_packed(&'static self, since_seq: u64) -> impl std::future::Future<Output = u64> {
+        struct WaitSeqPacked {
+            cell: &'static AsyncEventCell,
+            since_seq: u64,
+        }
+        impl std::future::Future for WaitSeqPacked {
+            type Output = u64;
+            fn poll(
+                self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Self::Output> {
+                let mut st = self.cell.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if st.seq > self.since_seq {
+                    return std::task::Poll::Ready((st.seq << 1) | (st.value & 1));
+                }
+                if !st.wakers.iter().any(|w| w.will_wake(cx.waker())) {
+                    st.wakers.push(cx.waker().clone());
+                }
+                std::task::Poll::Pending
+            }
+        }
+        WaitSeqPacked {
+            cell: self,
+            since_seq,
+        }
+    }
+}
+
+static LIBRARY_EVENTS: AsyncEventCell = AsyncEventCell::new(1);
+static NOTCH_EVENTS: AsyncEventCell = AsyncEventCell::new(0);
+
+#[cfg(target_os = "macos")]
+#[derive(Copy, Clone)]
+struct NotchSensorRect {
+    active: bool,
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+}
+
+#[cfg(target_os = "macos")]
+static NOTCH_RECT: Mutex<NotchSensorRect> = Mutex::new(NotchSensorRect {
+    active: false,
+    min_x: 0.0,
+    max_x: 0.0,
+    min_y: 0.0,
+    max_y: 0.0,
+});
+
+#[cfg(target_os = "macos")]
+fn eval_notch_cursor_macos() {
+    let rect = *NOTCH_RECT.lock().unwrap_or_else(|e| e.into_inner());
+    if !rect.active {
+        return;
+    }
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventCreate(source: *const std::ffi::c_void) -> *const std::ffi::c_void;
+        fn CGEventGetLocation(event: *const std::ffi::c_void) -> CGPoint;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(cf: *const std::ffi::c_void);
+    }
+    let inside = unsafe {
+        let ev = CGEventCreate(std::ptr::null());
+        if ev.is_null() {
+            return;
+        }
+        let pt = CGEventGetLocation(ev);
+        CFRelease(ev);
+        pt.x >= rect.min_x && pt.x <= rect.max_x && pt.y >= rect.min_y && pt.y <= rect.max_y
+    };
+    NOTCH_EVENTS.notify_if_changed(if inside { 1 } else { 0 });
+}
+
+fn bump_library_version() {
+    let next = LIBRARY_VERSION.fetch_add(1, Ordering::SeqCst) + 1;
+    LIBRARY_EVENTS.notify_value(next);
+}
+
 /// Exported to TSX as `import { CurioNative, KubaiIcon } from "curio-native"`
 /// plus GPU view renderer `"curio/model-viewport"` via `gpuView(...)`.
 #[native_module("curio-native")]
@@ -441,7 +602,7 @@ impl CurioNative {
             if let Ok(mut guard) = LAST_LOCAL_LIB_SIG.get_or_init(|| Mutex::new(None)).lock() {
                 *guard = sig;
             }
-            LIBRARY_VERSION.fetch_add(1, Ordering::SeqCst);
+            bump_library_version();
         }
         ok
     }
@@ -890,7 +1051,7 @@ impl CurioNative {
         match db::replace_full_state(Path::new(&root_dir), &state_json) {
             Ok(ver) => {
                 LAST_LOCAL_DB_VER.store(ver, Ordering::SeqCst);
-                LIBRARY_VERSION.fetch_add(1, Ordering::SeqCst);
+                bump_library_version();
                 ver
             }
             Err(_) => 0,
@@ -902,7 +1063,7 @@ impl CurioNative {
         match db::save_meta(Path::new(&root_dir), &meta_json) {
             Ok(ver) => {
                 LAST_LOCAL_DB_VER.store(ver, Ordering::SeqCst);
-                LIBRARY_VERSION.fetch_add(1, Ordering::SeqCst);
+                bump_library_version();
                 ver
             }
             Err(_) => 0,
@@ -914,7 +1075,7 @@ impl CurioNative {
         match db::upsert_items(Path::new(&root_dir), &items_json) {
             Ok(ver) => {
                 LAST_LOCAL_DB_VER.store(ver, Ordering::SeqCst);
-                LIBRARY_VERSION.fetch_add(1, Ordering::SeqCst);
+                bump_library_version();
                 ver
             }
             Err(_) => 0,
@@ -926,7 +1087,7 @@ impl CurioNative {
         match db::delete_items(Path::new(&root_dir), &ids_json) {
             Ok(ver) => {
                 LAST_LOCAL_DB_VER.store(ver, Ordering::SeqCst);
-                LIBRARY_VERSION.fetch_add(1, Ordering::SeqCst);
+                bump_library_version();
                 ver
             }
             Err(_) => 0,
@@ -1445,9 +1606,107 @@ impl CurioNative {
         }
     }
 
+    /// Configures macOS OS-event-driven global/local mouse monitors for the notch island sensor.
+    /// Zero polling & 0.00% idle CPU: monitors are removed when `active == false` and only wake
+    /// `wait_notch_state` when the cursor actually enters or leaves `[min_x..=max_x, min_y..=max_y]`.
+    pub fn set_notch_sensor(active: bool, min_x: f64, max_x: f64, min_y: f64, max_y: f64) {
+        #[cfg(target_os = "macos")]
+        {
+            {
+                let mut cfg = NOTCH_RECT.lock().unwrap_or_else(|e| e.into_inner());
+                *cfg = NotchSensorRect {
+                    active,
+                    min_x,
+                    max_x,
+                    min_y,
+                    max_y,
+                };
+            }
+            if !active {
+                NOTCH_EVENTS.notify_value(0);
+            }
+
+            fn apply_monitors_on_main(_mtm: objc2::MainThreadMarker, active: bool) {
+                use std::cell::RefCell;
+                use std::ptr::NonNull;
+                use objc2::rc::Retained;
+                use objc2::runtime::AnyObject;
+                use objc2_app_kit::{NSEvent, NSEventMask};
+
+                thread_local! {
+                    static MONITORS: RefCell<Vec<Retained<AnyObject>>> = const { RefCell::new(Vec::new()) };
+                }
+
+                MONITORS.with(|slot| {
+                    let mut list = slot.borrow_mut();
+                    if !active {
+                        for mon in list.drain(..) {
+                            unsafe { NSEvent::removeMonitor(&mon) };
+                        }
+                        return;
+                    }
+                    if !list.is_empty() {
+                        return;
+                    }
+                    let mask = NSEventMask::MouseMoved
+                        | NSEventMask::LeftMouseDragged
+                        | NSEventMask::RightMouseDragged
+                        | NSEventMask::OtherMouseDragged
+                        | NSEventMask::LeftMouseUp;
+                    let global_block = block2::RcBlock::new(|_ev: NonNull<NSEvent>| {
+                        eval_notch_cursor_macos();
+                    });
+                    if let Some(mon) =
+                        NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &global_block)
+                    {
+                        list.push(mon);
+                    }
+                    let local_block = block2::RcBlock::new(|ev: NonNull<NSEvent>| -> *mut NSEvent {
+                        eval_notch_cursor_macos();
+                        ev.as_ptr()
+                    });
+                    if let Some(mon) = unsafe {
+                        NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &local_block)
+                    } {
+                        list.push(mon);
+                    }
+                });
+            }
+
+            if let Some(mtm) = objc2::MainThreadMarker::new() {
+                apply_monitors_on_main(mtm, active);
+            } else {
+                dispatch2::DispatchQueue::main().exec_async(move || {
+                    if let Some(mtm) = objc2::MainThreadMarker::new() {
+                        apply_monitors_on_main(mtm, active);
+                    }
+                });
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (active, min_x, max_x, min_y, max_y);
+        }
+    }
+
+    /// Suspends with zero CPU until the notch hover state transitions beyond `since_seq`.
+    /// Returns `(seq << 1) | (inside ? 1 : 0)`.
+    pub async fn wait_notch_state(since_seq: u64) -> u64 {
+        NOTCH_EVENTS.wait_seq_packed(since_seq).await
+    }
+
     /// Monotonic version counter bumped on local atomic saves and external `library.json` changes.
     pub fn library_version() -> u64 {
         LIBRARY_VERSION.load(Ordering::SeqCst)
+    }
+
+    /// Suspends with zero CPU until `LIBRARY_VERSION` advances past `since`.
+    pub async fn wait_library_version(since: u64) -> u64 {
+        let cur = LIBRARY_VERSION.load(Ordering::SeqCst);
+        if cur > since {
+            return cur;
+        }
+        LIBRARY_EVENTS.wait_value_gt(since).await
     }
 
     /// Starts an event-driven background watcher on `<root_dir>/library.json` (kqueue on macOS, polling fallback elsewhere).
@@ -1488,7 +1747,7 @@ impl CurioNative {
                             *last_db_ver = cur_ver;
                             let local_ver = LAST_LOCAL_DB_VER.load(Ordering::SeqCst);
                             if cur_ver > 0 && cur_ver != local_ver {
-                                LIBRARY_VERSION.fetch_add(1, Ordering::SeqCst);
+                                bump_library_version();
                             }
                         }
                     }
@@ -1502,7 +1761,7 @@ impl CurioNative {
                         .ok()
                         .is_some_and(|g| *g == cur_sig);
                     if cur_sig.is_some() && !is_local_self_write {
-                        LIBRARY_VERSION.fetch_add(1, Ordering::SeqCst);
+                        bump_library_version();
                     }
                 }
             };

@@ -7,7 +7,6 @@ import { FileDialog, openPath, revealPath } from "nsh/desktop";
 import fs from "fs/promises";
 import { CurioNative } from "curio-native";
 import { appVersion } from "./updater";
-import { mainWindowHidden } from "./window-state";
 import type { BackupConfig, BackupSnapshot, ReferenceItem } from "../types";
 
 export { loadLocaleDict, loadLocaleDictObj, providerIconUri } from "./assets";
@@ -119,15 +118,8 @@ export function libraryVersion(): number {
   return CurioNative.libraryVersion();
 }
 
-export async function waitLibraryVersion(since: number, timeoutMs = 15000): Promise<number> {
-  const started = Date.now();
-  while (Date.now() - started < timeoutMs) {
-    const cur = CurioNative.libraryVersion();
-    if (cur > since) return cur;
-    const stepMs = mainWindowHidden() ? 4000 : 1500;
-    await new Promise((r) => setTimeout(r, stepMs));
-  }
-  return CurioNative.libraryVersion();
+export async function waitLibraryVersion(since: number): Promise<number> {
+  return CurioNative.waitLibraryVersion(since);
 }
 
 export function ensureItemThumbnail(srcPath: string, itemId: string, maxDim = THUMB_MAX_DIM): string {

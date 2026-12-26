@@ -423,6 +423,7 @@ name = "curio-native"
 version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
+ "block2",
  "bytemuck",
  "dispatch2",
  "gltf",

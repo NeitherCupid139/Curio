@@ -163,7 +163,22 @@ export function DesktopShell() {
     flash(count > 0 ? t("toast.imported", { count }) : t("toast.noSupportedImage"));
   };
 
-  // 仅当主窗口处于后台/隐藏状态时按需启动自适应光标检测（主窗口在前台时 0 轮询 0 CPU）
+  // 仅当主窗口处于后台/隐藏状态时注册原生 NSEvent 鼠标准入/移出监听（零轮询、0.00% 空闲 CPU）
+  effect(() => {
+    if (!isMac) return;
+    const inBg = isMainWindowInBackground();
+    const isOpen = expanded();
+    if (!inBg) {
+      CurioNative.setNotchSensor(false, 0, 0, 0, 0);
+      return;
+    }
+    const gm = notchMetrics();
+    const cx = gm.x + ISLAND_W / 2;
+    const halfW = isOpen ? ISLAND_W / 2 + 16 : SENSOR_W / 2;
+    const maxY = gm.y + (isOpen ? gm.islandH + 16 : gm.sensorH + 8);
+    CurioNative.setNotchSensor(true, cx - halfW, cx + halfW, gm.y - 2, maxY);
+  });
+
   effect(() => {
     if (!isMac) return;
     if (!isMainWindowInBackground()) {
@@ -172,57 +187,57 @@ export function DesktopShell() {
     }
 
     let cancelled = false;
-    let pollTimer: ReturnType<typeof setTimeout> | null = null;
-    let overSince = 0;
-    let cachedMetrics = notchMetrics();
-    let metricsAt = Date.now();
+    let openTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastInside = false;
+    let seq = 0;
 
-    const tick = () => {
-      if (cancelled) return;
-      if (modalBusy) {
-        pollTimer = setTimeout(tick, 220);
-        return;
-      }
-
-      const now = Date.now();
-      if (now - metricsAt > 5000) {
-        cachedMetrics = notchMetrics();
-        metricsAt = now;
-      }
-      const gm = cachedMetrics;
-      const cx = gm.x + ISLAND_W / 2;
-      const isOpen = expanded();
-      const halfW = isOpen ? ISLAND_W / 2 + 16 : SENSOR_W / 2;
-      const maxY = gm.y + (isOpen ? gm.islandH + 16 : gm.sensorH + 8);
-      const zone = CurioNative.cursorInRect(cx - halfW, cx + halfW, gm.y - 2, maxY, maxY + 120);
-
-      if (zone === 2) {
-        cancelCollapse();
-        if (!isOpen) {
-          if (overSince === 0) overSince = now;
-          if (now - overSince >= 50) {
-            expanded.set(true);
-            Window.get("curio-notch")?.show();
-          }
-        }
-        pollTimer = setTimeout(tick, 60);
-      } else {
-        overSince = 0;
-        if (isOpen && !dragOver() && !collapseTimer) {
-          scheduleCollapse();
-        }
-        // 光标远离顶部刘海区时退避至 280ms，靠近顶部或展开态保持 60ms 灵敏响应
-        pollTimer = setTimeout(tick, isOpen || zone === 1 ? 60 : 280);
+    const cancelOpen = () => {
+      if (openTimer) {
+        clearTimeout(openTimer);
+        openTimer = null;
       }
     };
 
-    pollTimer = setTimeout(tick, 120);
+    void (async () => {
+      while (!cancelled) {
+        let packed = 0;
+        try {
+          packed = Number(await CurioNative.waitNotchState(seq)) || 0;
+        } catch {
+          return;
+        }
+        if (cancelled) break;
+        const nextSeq = Math.floor(packed / 2);
+        const inside = packed % 2 === 1;
+        if (nextSeq <= seq) continue;
+        seq = nextSeq;
+        lastInside = inside;
+        if (modalBusy) continue;
+
+        if (inside) {
+          cancelCollapse();
+          if (!expanded() && !openTimer) {
+            openTimer = setTimeout(() => {
+              openTimer = null;
+              if (!cancelled && lastInside && !modalBusy) {
+                expanded.set(true);
+                Window.get("curio-notch")?.show();
+              }
+            }, 50);
+          }
+        } else {
+          cancelOpen();
+          if (expanded() && !dragOver() && !collapseTimer) {
+            scheduleCollapse();
+          }
+        }
+      }
+    })();
+
     return () => {
       cancelled = true;
-      if (pollTimer) {
-        clearTimeout(pollTimer);
-        pollTimer = null;
-      }
+      cancelOpen();
+      CurioNative.setNotchSensor(false, 0, 0, 0, 0);
     };
   });
 

@@ -857,8 +857,8 @@ export function createCurioStore() {
             })();
           }, 1200);
         }
-        // 启动 4 秒后后台回收 thumbs/ 孤儿文件并校验 256MB 磁盘 LRU 预算
-        setTimeout(() => runThumbMaintenance(items()), 4000);
+        // 启动 15 秒后后台回收 thumbs/ 孤儿文件并校验磁盘 LRU 预算（避开冷启动关键路径）
+        setTimeout(() => runThumbMaintenance(items()), 15000);
         const bcfg = backupConfig();
         if (bcfg.connected && bcfg.autoBackup && bcfg.targetPath) {
           const intervalMs = Math.max(1, bcfg.autoIntervalHours || 24) * 3600 * 1000;
