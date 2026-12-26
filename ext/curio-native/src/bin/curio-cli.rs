@@ -1,5 +1,5 @@
 //! Standalone Curio MCP/CLI binary in Rust.
-//! Shares the exact same `library.json` store as the NSH desktop app.
+//! Shares the exact same SQLite `library.db` store as the NSH desktop app.
 //! Usage:
 //!   curio-cli mcp                 # stdio JSON-RPC 2.0 MCP Server
 //!   curio-cli stats               # JSON library summary
@@ -13,6 +13,7 @@
 //!   curio-cli import <path>       # Copy & register a local asset into the library
 //!   curio-cli update <id> <json>  # Patch item fields (title, tags, folderIds, note, rating, favorite)
 //!   curio-cli delete <id>         # Remove item by ID
+//!   curio-cli seed-synthetic <n> [root]  # Seed synthetic SQLite+FTS5 benchmark DB
 //!   curio-cli mcp-config          # Print MCP client JSON snippet
 
 use std::fs;
@@ -413,6 +414,27 @@ fn main() {
                 max_dim,
             );
             println!("{raw}");
+        }
+        "seed-synthetic" => {
+            let count = args
+                .get(2)
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(10_000)
+                .max(1);
+            let root = args
+                .get(3)
+                .map(PathBuf::from)
+                .unwrap_or_else(library_root);
+            match db::seed_synthetic_library(&root, count) {
+                Ok(()) => println!(
+                    "{}",
+                    json!({ "ok": true, "count": count, "dbPath": db::db_path(&root) })
+                ),
+                Err(err) => {
+                    eprintln!("seed-synthetic failed: {err}");
+                    std::process::exit(1);
+                }
+            }
         }
         "mcp-config" => {
             let exe = std::env::current_exe()

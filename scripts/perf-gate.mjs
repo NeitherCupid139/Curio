@@ -9,7 +9,7 @@
 //   node scripts/perf-gate.mjs --app dist/macos/Curio.app --seed-items 10000
 //   node scripts/perf-gate.mjs --rust-only
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -68,13 +68,29 @@ function readCpuSeconds(pid) {
 }
 
 function readFootprint(pid) {
-  const out = execFileSync("footprint", [String(pid)], { encoding: "utf8" });
-  const fpMatch = out.match(/phys_footprint:\s*([0-9.]+)\s*([KMGB]+)/i);
-  const peakMatch = out.match(/phys_footprint_peak:\s*([0-9.]+)\s*([KMGB]+)/i);
-  return {
-    footprintMb: fpMatch ? parseSizeToMb(fpMatch[1], fpMatch[2]) : NaN,
-    peakMb: peakMatch ? parseSizeToMb(peakMatch[1], peakMatch[2]) : NaN,
-  };
+  const pidStr = String(pid);
+  const attempts = [
+    ["footprint", [pidStr], /phys_footprint:\s*([0-9.]+)\s*([KMGB]+)/i, /phys_footprint_peak:\s*([0-9.]+)\s*([KMGB]+)/i],
+    ["sudo", ["-n", "footprint", pidStr], /phys_footprint:\s*([0-9.]+)\s*([KMGB]+)/i, /phys_footprint_peak:\s*([0-9.]+)\s*([KMGB]+)/i],
+    ["vmmap", ["--summary", pidStr], /Physical footprint:\s*([0-9.]+)\s*([KMGB]+)/i, /Physical footprint \(peak\):\s*([0-9.]+)\s*([KMGB]+)/i],
+    ["sudo", ["-n", "vmmap", "--summary", pidStr], /Physical footprint:\s*([0-9.]+)\s*([KMGB]+)/i, /Physical footprint \(peak\):\s*([0-9.]+)\s*([KMGB]+)/i],
+  ];
+  for (const [cmd, cmdArgs, fpRe, peakRe] of attempts) {
+    try {
+      const out = execFileSync(cmd, cmdArgs, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+      const fpMatch = out.match(fpRe);
+      const peakMatch = out.match(peakRe);
+      if (fpMatch && peakMatch) {
+        return {
+          footprintMb: parseSizeToMb(fpMatch[1], fpMatch[2]),
+          peakMb: parseSizeToMb(peakMatch[1], peakMatch[2]),
+        };
+      }
+    } catch {
+      // Try next collector (CI runners may restrict direct task_for_pid without sudo).
+    }
+  }
+  return { footprintMb: NaN, peakMb: NaN };
 }
 
 function runRustBenchGate() {
@@ -105,66 +121,27 @@ function runRustBenchGate() {
 }
 
 function seedSyntheticSqliteLibrary(tmpHome, count) {
-  const dataDir = join(tmpHome, "Library/Application Support/Curio");
-  mkdirSync(dataDir, { recursive: true });
-  const dbPath = join(dataDir, "library.db");
-  const sqlFile = join(tmpHome, "seed.sql");
-
-  const sql = [
-    "PRAGMA journal_mode = WAL;",
-    "PRAGMA synchronous = OFF;",
-    "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
-    "CREATE TABLE folders (id TEXT PRIMARY KEY, sort_order INTEGER NOT NULL DEFAULT 0, name TEXT NOT NULL, icon TEXT NOT NULL DEFAULT 'folder', color TEXT NOT NULL DEFAULT '#5393FF', source TEXT NOT NULL DEFAULT 'user');",
-    "CREATE TABLE items (id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT 'image', format TEXT NOT NULL DEFAULT '', mime_type TEXT NOT NULL DEFAULT '', file_path TEXT NOT NULL DEFAULT '', preview_uri TEXT NOT NULL DEFAULT '', thumb_uri TEXT NOT NULL DEFAULT '', thumb_small_uri TEXT NOT NULL DEFAULT '', source_url TEXT NOT NULL DEFAULT '', width INTEGER NOT NULL DEFAULT 0, height INTEGER NOT NULL DEFAULT 0, size_bytes INTEGER NOT NULL DEFAULT 0, sha256 TEXT NOT NULL DEFAULT '', suggested_folder TEXT NOT NULL DEFAULT '', rating INTEGER NOT NULL DEFAULT 0, favorite INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL DEFAULT '', added_at TEXT NOT NULL DEFAULT '', review_status TEXT NOT NULL DEFAULT 'none', import_mode TEXT NOT NULL DEFAULT 'copy', tags_json TEXT NOT NULL DEFAULT '[]', suggested_tags_json TEXT NOT NULL DEFAULT '[]', folder_ids_json TEXT NOT NULL DEFAULT '[]', colors_json TEXT NOT NULL DEFAULT '[]', versions_json TEXT NOT NULL DEFAULT '[]');",
-    "CREATE INDEX idx_items_fav_added ON items(favorite DESC, added_at DESC);",
-    "CREATE INDEX idx_items_sha256 ON items(sha256);",
-    "CREATE INDEX idx_items_review ON items(review_status);",
-    "CREATE INDEX idx_items_format ON items(format);",
-    "CREATE INDEX idx_items_rating ON items(rating);",
-    "CREATE TABLE item_folders (item_id TEXT NOT NULL, folder_id TEXT NOT NULL, PRIMARY KEY (item_id, folder_id));",
-    "CREATE INDEX idx_item_folders_folder ON item_folders(folder_id);",
-    "CREATE TABLE item_tags (item_id TEXT NOT NULL, tag TEXT NOT NULL, PRIMARY KEY (item_id, tag));",
-    "CREATE INDEX idx_item_tags_tag ON item_tags(tag);",
-    "CREATE VIRTUAL TABLE items_fts USING fts5(id UNINDEXED, title, summary, note, tags, suggested_tags, suggested_folder, format, kind, folder_names, tokenize='trigram');",
-    "BEGIN;",
-    "INSERT INTO meta (key, value) VALUES ('db_initialized','1'),('schema_version','1'),('library_name','PerfGate 10K'),('onboarding_completed','true'),('data_version','1');",
-    "INSERT INTO folders (id, sort_order, name, icon, color, source) VALUES ('f_ui',0,'UI Design','palette','#5393FF','user'),('f_3d',1,'3D Render','box','#10B981','user');",
-    `WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < ${count})
-     INSERT INTO items (id, title, kind, format, mime_type, file_path, preview_uri, thumb_uri, thumb_small_uri, width, height, size_bytes, sha256, rating, favorite, note, summary, added_at, review_status, import_mode, tags_json, folder_ids_json, colors_json)
-     SELECT
-       printf('ref_%05d', x),
-       printf('Reference Asset #%05d 视觉灵感', x),
-       'image',
-       CASE WHEN x % 3 = 0 THEN 'PNG' ELSE 'JPG' END,
-       CASE WHEN x % 3 = 0 THEN 'image/png' ELSE 'image/jpeg' END,
-       '', '', '', '',
-       1200, 900, 120000 + x,
-       printf('sha_%05d', x),
-       x % 6,
-       CASE WHEN x % 50 = 0 THEN 1 ELSE 0 END,
-       'synthetic perf benchmark item',
-       'minimal design layout reference',
-       printf('2026-12-%02dT%02d:%02d:%02dZ', 1 + (x % 25), (x / 3600) % 24, (x / 60) % 60, x % 60),
-       CASE WHEN x % 10 = 0 THEN 'pending' ELSE 'reviewed' END,
-       'copy',
-       printf('["tag_%d","ui"]', x % 20),
-       CASE WHEN x % 2 = 0 THEN '["f_ui"]' ELSE '[]' END,
-       '["#5393ff","#10b981"]'
-     FROM cnt;`,
-    `WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < ${count})
-     INSERT INTO item_folders (item_id, folder_id) SELECT printf('ref_%05d', x), 'f_ui' FROM cnt WHERE x % 2 = 0;`,
-    `WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < ${count})
-     INSERT INTO item_tags (item_id, tag) SELECT printf('ref_%05d', x), printf('tag_%d', x % 20) FROM cnt;`,
-    `INSERT INTO items_fts (id, title, summary, note, tags, suggested_tags, suggested_folder, format, kind, folder_names)
-     SELECT id, title, summary, note, tags_json, '', '', format, kind, CASE WHEN folder_ids_json != '[]' THEN 'UI Design' ELSE '' END FROM items;`,
-    "COMMIT;",
-    "PRAGMA wal_checkpoint(TRUNCATE);",
-  ].join("\n");
-
-  writeFileSync(sqlFile, sql, "utf8");
-  execFileSync("sqlite3", [dbPath, `.read ${sqlFile}`], { stdio: "pipe" });
-  rmSync(sqlFile, { force: true });
-  console.log(`[perf-gate] Seeded ${count} synthetic SQLite+FTS5 items at ${dbPath}`);
+  const libDir = join(tmpHome, "Library/Application Support/Curio");
+  const out = execFileSync(
+    "cargo",
+    [
+      "run",
+      "--release",
+      "--manifest-path",
+      join(root, "ext/curio-native/Cargo.toml"),
+      "--bin",
+      "curio-cli",
+      "--",
+      "seed-synthetic",
+      String(count),
+      libDir,
+    ],
+    {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "inherit"],
+    },
+  );
+  console.log(`[perf-gate] Seeded ${count} synthetic SQLite+FTS5 items via bundled curio-cli: ${out.trim()}`);
 }
 
 async function runMacAppGate() {

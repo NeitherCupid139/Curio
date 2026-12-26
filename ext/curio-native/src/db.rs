@@ -1,5 +1,5 @@
 // [INPUT]: 依赖 rusqlite (bundled SQLite + FTS5)、serde/serde_json 与标准库文件系统
-// [OUTPUT]: 导出 CurioDb（WAL + FTS5 trigram 索引库引擎、library.json 自动无损迁移、增量 upsert/delete/meta、分页查询、统计聚合与 JSON 快照导出）
+// [OUTPUT]: 导出 CurioDb（WAL + FTS5 trigram 索引库引擎、library.json 自动无损迁移、增量 upsert/delete/meta、分页查询、统计聚合、JSON 快照导出与合成压测库生成）
 // [POS]: ext/curio-native 的持久化存储核心，供 lib.rs（桌面端 NSH 模块）与 bin/curio-cli.rs（独立 MCP/CLI）共享。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
@@ -1073,6 +1073,71 @@ pub fn checkpoint_and_export_json(root_dir: &Path, dst_json: &Path) -> Result<us
     Ok(count)
 }
 
+/// Seeds a synthetic SQLite + FTS5 library of `count` items using the bundled SQLite engine
+/// (no host `sqlite3` CLI or host FTS5 module required). Used by `curio-cli seed-synthetic` & CI perf-gate.
+pub fn seed_synthetic_library(root_dir: &Path, count: usize) -> Result<(), String> {
+    let conn = open_connection(root_dir)?;
+    let sql = format!(
+        "
+        BEGIN;
+        DELETE FROM meta;
+        DELETE FROM folders;
+        DELETE FROM items;
+        DELETE FROM item_folders;
+        DELETE FROM item_tags;
+        DELETE FROM items_fts;
+        INSERT INTO meta (key, value) VALUES
+            ('db_initialized', '1'),
+            ('schema_version', '1'),
+            ('library_name', 'PerfGate {count}'),
+            ('onboarding_completed', 'true'),
+            ('data_version', '1');
+        INSERT INTO folders (id, sort_order, name, icon, color, source) VALUES
+            ('f_ui', 0, 'UI Design', 'palette', '#5393FF', 'user'),
+            ('f_3d', 1, '3D Render', 'box', '#10B981', 'user');
+        WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < {count})
+        INSERT INTO items (
+            id, title, kind, format, mime_type, file_path, preview_uri, thumb_uri, thumb_small_uri,
+            width, height, size_bytes, sha256, rating, favorite, note, summary, added_at,
+            review_status, import_mode, tags_json, folder_ids_json, colors_json
+        )
+        SELECT
+            printf('ref_%05d', x),
+            printf('Reference Asset #%05d 视觉灵感', x),
+            'image',
+            CASE WHEN x % 3 = 0 THEN 'PNG' ELSE 'JPG' END,
+            CASE WHEN x % 3 = 0 THEN 'image/png' ELSE 'image/jpeg' END,
+            '', '', '', '',
+            1200, 900, 120000 + x,
+            printf('sha_%05d', x),
+            x % 6,
+            CASE WHEN x % 50 = 0 THEN 1 ELSE 0 END,
+            'synthetic perf benchmark item',
+            'minimal design layout reference',
+            printf('2026-12-%02dT%02d:%02d:%02dZ', 1 + (x % 25), (x / 3600) % 24, (x / 60) % 60, x % 60),
+            CASE WHEN x % 10 = 0 THEN 'pending' ELSE 'reviewed' END,
+            'copy',
+            printf('[\"tag_%d\",\"ui\"]', x % 20),
+            CASE WHEN x % 2 = 0 THEN '[\"f_ui\"]' ELSE '[]' END,
+            '[\"#5393ff\",\"#10b981\"]'
+        FROM cnt;
+        WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < {count})
+        INSERT INTO item_folders (item_id, folder_id)
+        SELECT printf('ref_%05d', x), 'f_ui' FROM cnt WHERE x % 2 = 0;
+        WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < {count})
+        INSERT INTO item_tags (item_id, tag)
+        SELECT printf('ref_%05d', x), printf('tag_%d', x % 20) FROM cnt;
+        INSERT INTO items_fts (id, title, summary, note, tags, suggested_tags, suggested_folder, format, kind, folder_names)
+        SELECT id, title, summary, note, tags_json, '', '', format, kind,
+               CASE WHEN folder_ids_json != '[]' THEN 'UI Design' ELSE '' END
+        FROM items;
+        COMMIT;
+        PRAGMA wal_checkpoint(TRUNCATE);
+        "
+    );
+    conn.execute_batch(&sql).map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1235,6 +1300,36 @@ mod tests {
             "10k windowed page query too slow: {page_ms}ms (bulk insert {insert_ms}ms)"
         );
         assert!(fts_ms < 250, "10k FTS5 CJK search too slow: {fts_ms}ms");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn seed_synthetic_library_populates_items_and_fts5() {
+        let dir = std::env::temp_dir().join(format!("curio-seed-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        seed_synthetic_library(&dir, 250).unwrap();
+
+        let meta = load_bootstrap_meta(&dir).unwrap();
+        assert_eq!(meta["stats"]["total"], 250);
+        assert_eq!(meta["meta"]["onboardingCompleted"], true);
+
+        let hits = search_ids(&dir, "视觉灵感").unwrap();
+        assert_eq!(hits.len(), 250);
+
+        let page = query_items(
+            &dir,
+            &QueryRequest {
+                nav: Some("sys:all".into()),
+                limit: Some(50),
+                offset: Some(0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(page["total"], 250);
+        assert_eq!(page["items"].as_array().unwrap().len(), 50);
 
         let _ = fs::remove_dir_all(&dir);
     }
